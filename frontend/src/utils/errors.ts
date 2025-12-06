@@ -17,9 +17,16 @@ const emailKeywords = ['email', 'smtp', 'mailgun', 'sendgrid'];
 
 export function formatApiError(error: unknown, fallback = 'Unexpected error'): string {
   if (error instanceof ApiError) {
+    const responseError = 
+      error.response && 
+      typeof error.response === 'object' && 
+      'error' in error.response && 
+      typeof error.response.error === 'string'
+        ? error.response.error
+        : null;
+    
     const baseMessage =
-      statusMessages[error.status] ||
-      (typeof error.response?.error === 'string' ? error.response.error : error.message);
+      statusMessages[error.status] || responseError || error.message;
 
     if (aiKeywords.some((keyword) => baseMessage.toLowerCase().includes(keyword))) {
       return `${baseMessage} Our AI service seems down — please try again soon.`;
