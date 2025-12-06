@@ -1,0 +1,11 @@
+import { Router } from 'express';
+
+const router = Router();
+
+// Placeholder route
+router.get('/', (_req, res) => {
+  res.json({ message: 'API routes' });
+});
+
+export default router;
+
