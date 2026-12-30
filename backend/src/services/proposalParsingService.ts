@@ -224,7 +224,7 @@ Please analyze this proposal and return a JSON object with all the relevant prop
     }
 
     if (extractedData.totalPrice) {
-      const priceInfo = extractedData.currency 
+      const priceInfo = extractedData.currency && !extractedData.totalPrice.toUpperCase().startsWith(extractedData.currency.toUpperCase() + " ")
         ? `${extractedData.currency} ${extractedData.totalPrice}`
         : extractedData.totalPrice;
       parts.push(`\nTotal Price: ${priceInfo}`);
@@ -328,87 +328,42 @@ Please analyze this proposal and return a JSON object with all the relevant prop
       const aiResponse = await this.aiService.generateCompletion(userPrompt, systemPrompt);
 
       // Parse and validate AI response
-      let parsedResponse: any;
+      let parsedResponse: unknown;
       try {
-        // Clean the response - remove markdown code blocks if present
-        let cleanedResponse = aiResponse.trim();
-        
-        // Remove markdown code blocks (```json ... ``` or ``` ... ```)
-        cleanedResponse = cleanedResponse.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
-        cleanedResponse = cleanedResponse.trim();
-        
-        // Try to extract JSON object if there's extra text
-        const jsonMatch = cleanedResponse.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          parsedResponse = JSON.parse(jsonMatch[0]);
-        } else {
-          parsedResponse = JSON.parse(cleanedResponse);
-        }
-      } catch (parseError) {
-        const errorMessage = parseError instanceof Error ? parseError.message : 'Unknown parse error';
-        throw new Error(
-          `Failed to parse AI response as JSON: ${errorMessage}. Response preview: ${aiResponse.substring(0, 300)}`
-        );
+        const json = aiResponse.match(/\{[\s\S]*\}/)?.[0] ?? aiResponse;
+        // Both extraction prompts allow null for omitted fields.
+        parsedResponse = JSON.parse(json, (_key, value) => value === null ? undefined : value);
+      } catch {
+        throw new Error('Invalid JSON returned by extraction service');
       }
 
-      // Validate extracted data
-      const validationResult = ProposalExtractionSchema.safeParse(parsedResponse);
-      if (!validationResult.success) {
-        // If validation fails, try to use what we can extract
-        console.warn('Proposal extraction validation failed:', validationResult.error.message);
-        // Use partial data if possible
-        parsedResponse = {
-          summary: parsedResponse.summary || 'Proposal extracted with some validation issues',
-          ...parsedResponse,
-        };
-      }
-
-      const extractedData = validationResult.success 
-        ? validationResult.data 
-        : (parsedResponse as ProposalExtractionResult);
-
-      // Format proposal text
+      const validation = ProposalExtractionSchema.safeParse(parsedResponse);
+      if (!validation.success) throw new Error('Invalid proposal fields');
+      const extractedData = validation.data;
       const proposalText = this.formatProposalText(extractedData);
+      if (!proposalText.trim()) throw new Error('No usable proposal fields');
 
-      // Check if proposal already exists
-      const existingProposal = await ProposalModel.findByRFPAndVendor(request.rfpId, request.vendorId);
-
-      let proposal;
-      if (existingProposal) {
-        // Update existing proposal
-        proposal = await ProposalModel.update(existingProposal.id, {
-          proposal_text: proposalText,
-          status: 'submitted',
-          submitted_at: new Date(),
-        });
-        
-        if (!proposal) {
-          throw new Error('Failed to update existing proposal');
-        }
-      } else {
-        // Create new proposal
-        const proposalInput: CreateProposalInput = {
-          rfp_id: request.rfpId,
-          vendor_id: request.vendorId,
-          status: 'submitted',
-          proposal_text: proposalText,
-          submitted_at: new Date(),
-        };
-
-        proposal = await ProposalModel.create(proposalInput);
+      // Incoming mail must never replace a saved bid, even on concurrent retries.
+      if (await ProposalModel.findByRFPAndVendor(request.rfpId, request.vendorId)) {
+        throw new Error('A proposal already exists. Review it before making changes.');
       }
+      const proposalInput: CreateProposalInput = {
+        source_email_id: request.emailLogId,
+        rfp_id: request.rfpId,
+        vendor_id: request.vendorId,
+        status: 'pending',
+        proposal_text: proposalText,
+        submitted_at: new Date(),
+      };
+      const proposal = await ProposalModel.create(proposalInput);
 
       // Determine confidence
       const confidence = this.determineConfidence(extractedData);
 
-      // Convert proposal to plain object with id field
-      const proposalData = proposal.toJSON ? proposal.toJSON() : {
-        id: proposal._id.toString(),
-        ...proposal.toObject(),
-      };
-
       return {
-        proposal: proposalData as any,
+        proposal: {
+          ...proposal.toJSON(), id: proposal.id, rfp_id: String(proposal.rfp_id), vendor_id: String(proposal.vendor_id),
+        },
         extractedData,
         parsingMetadata: {
           source,

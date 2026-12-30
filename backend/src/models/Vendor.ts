@@ -103,7 +103,7 @@ vendorSchema.statics.findByEmail = async function (
   email: string
 ): Promise<Vendor | null> {
   const Model = this as Model<Vendor>;
-  return Model.findOne({ email }).exec();
+  return Model.findOne({ email }).collation({locale:"en", strength:2}).exec();
 };
 
 vendorSchema.statics.update = async function (

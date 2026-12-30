@@ -12,9 +12,6 @@ const statusMessages: Record<number, string> = {
   503: 'Service temporarily unavailable. Retry shortly.',
 };
 
-const aiKeywords = ['ai', 'openai', 'anthropic', 'model'];
-const emailKeywords = ['email', 'smtp', 'mailgun', 'sendgrid'];
-
 export function formatApiError(error: unknown, fallback = 'Unexpected error'): string {
   if (error instanceof ApiError) {
     const responseError = 
@@ -25,16 +22,9 @@ export function formatApiError(error: unknown, fallback = 'Unexpected error'): s
         ? error.response.error
         : null;
     
+    if (error.status === 409 && responseError) return responseError;
     const baseMessage =
       statusMessages[error.status] || responseError || error.message;
-
-    if (aiKeywords.some((keyword) => baseMessage.toLowerCase().includes(keyword))) {
-      return `${baseMessage} Our AI service seems down — please try again soon.`;
-    }
-
-    if (emailKeywords.some((keyword) => baseMessage.toLowerCase().includes(keyword))) {
-      return `${baseMessage} Emails were not sent; no vendors were notified.`;
-    }
 
     return baseMessage;
   }

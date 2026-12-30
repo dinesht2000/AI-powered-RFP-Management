@@ -1,17 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { DecisionHistory } from '../components/DecisionHistory';
+import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../services/api';
-import type {
-  Proposal,
-  ProposalComparisonMetric,
-  AIRecommendation,
-  ProposalStatus,
-} from '../types/proposal';
+import type { GetProposalComparisonResponse, Proposal } from '../types/proposal';
 import { ProposalList, type ProposalFilters } from '../components/ProposalList';
 import { formatApiError } from '../utils/errors';
 import { ComparisonView } from '../components/ComparisonView';
 import { RecommendationCard } from '../components/RecommendationCard';
-import type { RFP } from '../types/rfp';
 
 const defaultFilters: ProposalFilters = {
   search: '',
@@ -21,217 +16,131 @@ const defaultFilters: ProposalFilters = {
   sortDirection: 'desc',
 };
 
-const getAverageScore = (proposal: Proposal) => {
-  if (!proposal.scores || proposal.scores.length === 0) return 0;
-  const total = proposal.scores.reduce((sum, metric) => sum + metric.score, 0);
-  return total / proposal.scores.length;
-};
-
-const applyFilters = (proposals: Proposal[], filters: ProposalFilters) => {
-  const filtered = proposals.filter((proposal) => {
-    const matchesSearch =
-      !filters.search ||
-      proposal.vendor_name.toLowerCase().includes(filters.search.toLowerCase()) ||
-      (proposal.summary?.toLowerCase().includes(filters.search.toLowerCase()) ?? false);
-
-    const matchesStatus =
-      filters.status === 'all' || proposal.status === (filters.status as ProposalStatus);
-
-    const matchesScore = getAverageScore(proposal) * 1 >= filters.minScore;
-
-    return matchesSearch && matchesStatus && matchesScore;
-  });
-
-  const sorted = [...filtered].sort((a, b) => {
-    const direction = filters.sortDirection === 'asc' ? 1 : -1;
+function applyFilters(proposals: Proposal[], filters: ProposalFilters, rankable: boolean) {
+  const query = filters.search.trim().toLowerCase();
+  const direction = filters.sortDirection === 'asc' ? 1 : -1;
+  return proposals.filter(p =>
+    (filters.status === 'all' || p.status === filters.status) &&
+    (!rankable || (p.scores.overallScore ?? 0) >= filters.minScore) &&
+    [p.vendorName, p.vendorCompany, p.extractedData?.summary].join(' ').toLowerCase().includes(query)
+  ).sort((a, b) => {
+    if (rankable && a.status !== b.status && (a.status === 'rejected' || b.status === 'rejected')) return a.status === 'rejected' ? 1 : -1;
+    if (filters.sortBy === 'vendor' || (!rankable && filters.sortBy !== 'timeline')) {
+      return a.vendorName.localeCompare(b.vendorName) * direction;
+    }
     if (filters.sortBy === 'price') {
-      return (a.total_price - b.total_price) * direction;
+      const x = a.pricing.numericPrice;
+      const y = b.pricing.numericPrice;
+      if (x === null || y === null) return Number(x === null) - Number(y === null);
+      return (x - y) * direction;
     }
     if (filters.sortBy === 'timeline') {
-      return ((a.timeline_weeks ?? 0) - (b.timeline_weeks ?? 0)) * direction;
+      return (a.terms.deliveryTerms ?? '').localeCompare(b.terms.deliveryTerms ?? '', undefined, { numeric: true }) * direction;
     }
-    return (getAverageScore(a) - getAverageScore(b)) * direction;
+    return ((a.scores.overallScore ?? 0) - (b.scores.overallScore ?? 0)) * direction;
   });
+}
 
-  return sorted;
-};
+function canRank(data?: GetProposalComparisonResponse['data']) {
+  return !!data && !data.rankingBlockedReason && data.proposals.length > 0
+    && data.proposals.every(p => p.status === 'rejected' || Number.isFinite(p.scores.overallScore));
+}
 
 export function ProposalComparisonPage() {
   const { id } = useParams<{ id: string }>();
-  const [rfp, setRfp] = useState<RFP | null>(null);
-  const [proposals, setProposals] = useState<Proposal[]>([]);
-  const [comparisonMetrics, setComparisonMetrics] = useState<ProposalComparisonMetric[]>([]);
-  const [recommendation, setRecommendation] = useState<AIRecommendation | undefined>();
-  const [filters, setFilters] = useState<ProposalFilters>(defaultFilters);
+  const [comparison, setComparison] = useState<GetProposalComparisonResponse['data']>();
+  const [filters, setFilters] = useState(defaultFilters);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [loadingProposals, setLoadingProposals] = useState(true);
-  const [loadingComparison, setLoadingComparison] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string>();
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     if (!id) return;
-    loadRfp(id);
-    loadProposals(id);
-    loadComparison(id);
-  }, [id]);
-
-  const loadRfp = async (rfpId: string) => {
-    try {
-      const response = await api.getRFPById(rfpId);
-      setRfp(response.data);
-    } catch (err) {
-      console.warn('Unable to fetch RFP metadata', err);
-    }
-  };
-
-  const loadProposals = async (rfpId: string) => {
-    setLoadingProposals(true);
-    setError(null);
-    try {
-      const response = await api.getProposalsByRfp(rfpId);
-      setProposals(response.data || []);
-    } catch (err) {
-      setError(formatApiError(err, 'Failed to load proposals'));
-    } finally {
-      setLoadingProposals(false);
-    }
-  };
-
-  const loadComparison = async (rfpId: string) => {
-    setLoadingComparison(true);
-    try {
-      const response = await api.getProposalComparison(rfpId);
-      setComparisonMetrics(response.data?.metrics || []);
-      setRecommendation(response.data?.recommendation);
-    } catch (err) {
-      console.warn('Comparison data unavailable', err);
-    } finally {
-      setLoadingComparison(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!proposals.length) {
-      setSelectedIds([]);
-      return;
-    }
-
-    setSelectedIds((prev) => {
-      const stillValid = prev.filter((idValue) => proposals.some((p) => p.id === idValue));
-      if (stillValid.length > 0) {
-        return stillValid;
-      }
-      const top = [...proposals]
-        .sort((a, b) => getAverageScore(b) - getAverageScore(a))
-        .slice(0, 3)
-        .map((proposal) => proposal.id);
-      return top;
+    let active = true;
+    setComparison(undefined);
+    setError(undefined);
+    api.getProposalComparison(id).then(({ data }) => {
+      if (!active) return;
+      const rankable = canRank(data);
+      const initial: ProposalFilters = rankable ? defaultFilters : { ...defaultFilters, sortBy: 'vendor', sortDirection: 'asc' };
+      setFilters(initial);
+      const top = applyFilters(rankable ? data.proposals.filter(p => p.status !== 'rejected') : data.proposals, initial, rankable).slice(0, 3);
+      setSelectedIds(top.map(p => p.proposalId));
+      setComparison(data);
+    }).catch(err => {
+      if (active) setError(formatApiError(err, 'Failed to load proposals'));
     });
-  }, [proposals]);
+    return () => { active = false; };
+  }, [id, retry]);
 
-  const filteredProposals = useMemo(
-    () => applyFilters(proposals, filters),
-    [proposals, filters]
-  );
-
-  const selectedProposals = useMemo(
-    () => proposals.filter((proposal) => selectedIds.includes(proposal.id)),
-    [proposals, selectedIds]
-  );
-
-  const handleToggleSelect = (proposalId: string) => {
-    setSelectedIds((prev) => {
-      if (prev.includes(proposalId)) {
-        return prev.filter((idValue) => idValue !== proposalId);
-      }
-      if (prev.length >= 3) {
-        window.alert('Select up to three proposals for comparison.');
-        return prev;
-      }
-      return [...prev, proposalId];
-    });
+  const toggle = (proposalId: string) => {
+    if (selectedIds.includes(proposalId)) {
+      setSelectedIds(selectedIds.filter(value => value !== proposalId));
+    } else if (selectedIds.length >= 3) {
+      window.alert('Select up to three proposals for comparison.');
+    } else {
+      setSelectedIds([...selectedIds, proposalId]);
+    }
   };
 
-  const handleHighlightProposal = useCallback(
-    (proposalId: string) => {
-      if (selectedIds.includes(proposalId)) return;
-      setSelectedIds((prev) => {
-        const without = prev.filter((idValue) => idValue !== proposalId);
-        return [...without, proposalId].slice(-3);
-      });
-    },
-    [selectedIds]
-  );
-
-  const isLoading = loadingProposals || loadingComparison;
-
-  if (!id) {
-    return (
-      <div className="proposal-page">
-        <p>RFP not found.</p>
-        <Link to="/rfps" className="btn btn-primary">
-          Back to RFPs
-        </Link>
-      </div>
-    );
-  }
-
+  if (!id) return <Link to="/rfps">Back to RFPs</Link>;
+  const proposals = comparison?.proposals ?? [];
+  const rankable = canRank(comparison);
+  const weights = comparison?.scoringWeights;
   return (
     <div className="proposal-page">
       <div className="page-header">
-        <Link to={`/rfps/${id}`} className="back-link">
-          ← Back to RFP
-        </Link>
-        <h1>{rfp ? `Proposals for ${rfp.title}` : 'Proposal Comparison'}</h1>
-        <p className="subtitle">
-          Review submitted proposals, compare them side-by-side, and leverage AI scoring to pick the
-          best vendor.
-        </p>
+        <Link to={`/rfps/${id}`} className="back-link">← Back to RFP</Link>
+        <h1>{comparison ? `Proposals for ${comparison.rfpTitle}` : 'Proposal comparison'}</h1>
+        <p className="subtitle">Compare prices and terms across up to three vendors. Verify currencies and missing details before choosing a bid.</p>
       </div>
-
-      {error && (
-        <div className="error-message">
+      {comparison && proposals.length > 0 && (!rankable ? (
+        <div role="status" className="overview-alert">
+          Ranking unavailable. {comparison.rankingBlockedReason || 'Some scores are missing.'}
+        </div>
+      ) : weights && (
+        <details className="score-guide">
+          <summary>Scoring criteria · Price {weights.price * 100}% · Terms {weights.term * 100}% · Completeness {weights.completeness * 100}%</summary>
+          <p>Price scores range from 100 for the lowest quote to 0 for the highest. Identical prices receive 50.
+            Terms award up to 40 points for payment, 30 for delivery, 20 for warranty and 10 for validity.
+            Completeness measures the fields found in the quote. Scores exclude rejected bids and use eligible submissions, including those hidden by filters.</p>
+        </details>
+      ))}
+      {error ? (
+        <div className="error-message" role="alert">
           <span>{error}</span>
-          <div className="error-actions">
-            <button className="btn-retry" onClick={() => loadProposals(id)}>
-              Retry
-            </button>
+          <button className="btn-retry" onClick={() => setRetry(retry + 1)}>Retry</button>
+        </div>
+      ) : (
+        <div className="proposal-page-grid">
+          <div className="proposal-column">
+            <ProposalList
+              proposals={applyFilters(proposals, filters, rankable)}
+              onVerified={() => setRetry(r => r + 1)}
+              rankable={rankable}
+              loading={!comparison}
+              filters={filters}
+              onFiltersChange={setFilters}
+              selectedIds={selectedIds}
+              onToggleSelect={toggle}
+              totalCount={proposals.length}
+            />
           </div>
-        </div>
-      )}
-
-      <div className="proposal-page-grid">
-        <div className="proposal-column">
-          <ProposalList
-            proposals={filteredProposals}
-            loading={loadingProposals}
-            filters={filters}
-            onFiltersChange={setFilters}
-            selectedIds={selectedIds}
-            onToggleSelect={handleToggleSelect}
-            totalCount={proposals.length}
-          />
-        </div>
-
-        <div className="proposal-column">
-          {isLoading ? (
-            <div className="loading-state">
-              <span className="spinner" />
-              <p>Loading comparison...</p>
+          {comparison && (
+            <div className="proposal-column">
+              {rankable && comparison.recommendation && (
+                <RecommendationCard
+                  recommendation={comparison.recommendation}
+                  proposals={proposals}
+                  onHighlightProposal={key => { if (!selectedIds.includes(key)) toggle(key); }}
+                />
+              )}
+              <ComparisonView rankable={rankable} selectedProposals={selectedIds.flatMap(id => proposals.filter(p => p.proposalId === id))} />
+              <DecisionHistory key={id} id={id} proposals={proposals} />
             </div>
-          ) : (
-            <>
-              <RecommendationCard
-                recommendation={recommendation}
-                proposals={proposals}
-                onHighlightProposal={handleHighlightProposal}
-              />
-              <ComparisonView selectedProposals={selectedProposals} metrics={comparisonMetrics} />
-            </>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 }
-

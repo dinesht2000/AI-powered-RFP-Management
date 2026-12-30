@@ -1,11 +1,14 @@
-import type { ChangeEvent } from 'react';
+import { useCanEdit } from '../session';
+import { fetchApi } from '../services/api';
+import { formatApiError } from '../utils/errors';
+import { useState, type ChangeEvent } from 'react';
 import type { Proposal, ProposalStatus } from '../types/proposal';
 
 export interface ProposalFilters {
   search: string;
   status: ProposalStatus | 'all';
   minScore: number;
-  sortBy: 'score' | 'price' | 'timeline';
+  sortBy: 'vendor' | 'score' | 'price' | 'timeline';
   sortDirection: 'asc' | 'desc';
 }
 
@@ -17,36 +20,24 @@ interface ProposalListProps {
   selectedIds: string[];
   onToggleSelect: (proposalId: string) => void;
   totalCount: number;
+  rankable: boolean;
+  onVerified: () => void;
 }
 
 const statusLabel: Record<ProposalStatus, string> = {
   submitted: 'Submitted',
   under_review: 'Under Review',
-  shortlisted: 'Shortlisted',
+  pending: 'Pending',
   rejected: 'Rejected',
-  awarded: 'Awarded',
+  accepted: 'Accepted',
 };
 
 const statusClass: Record<ProposalStatus, string> = {
   submitted: 'status-chip-pending',
   under_review: 'status-chip-pending',
-  shortlisted: 'status-chip-active',
+  pending: 'status-chip-pending',
   rejected: 'status-chip-inactive',
-  awarded: 'status-chip-active',
-};
-
-const formatCurrency = (amount: number, currency = 'USD') => {
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency,
-    maximumFractionDigits: 0,
-  }).format(amount);
-};
-
-const getAverageScore = (proposal: Proposal) => {
-  if (!proposal.scores || proposal.scores.length === 0) return 0;
-  const total = proposal.scores.reduce((sum, metric) => sum + metric.score, 0);
-  return Math.round(total / proposal.scores.length);
+  accepted: 'status-chip-active',
 };
 
 export function ProposalList({
@@ -57,7 +48,22 @@ export function ProposalList({
   selectedIds,
   onToggleSelect,
   totalCount,
+  rankable, onVerified,
 }: ProposalListProps) {
+  const canEdit = useCanEdit();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  async function verify(p: Proposal) {
+    setSaving(true);
+    setError('');
+    try {
+      await fetchApi('/proposals/' + p.proposalId, {method:'PUT',body:JSON.stringify({
+        status:p.status, expectedUpdatedAt:p.updatedAt,
+      })});
+      onVerified();
+    } catch (err) { setError(formatApiError(err)); }
+    finally { setSaving(false); }
+  }
   const handleInputChange = (event: ChangeEvent<HTMLInputElement>) => {
     const { name, value } = event.target;
     onFiltersChange({
@@ -79,6 +85,7 @@ export function ProposalList({
 
   return (
     <div className="proposal-panel">
+      {error && <p role="alert">{error}</p>}
       <div className="proposal-panel-header">
         <div>
           <h2>Proposals</h2>
@@ -92,6 +99,7 @@ export function ProposalList({
         <input
           type="text"
           className="proposal-search"
+          aria-label="Search proposals"
           placeholder="Search by vendor or keywords"
           name="search"
           value={filters.search}
@@ -110,7 +118,7 @@ export function ProposalList({
           </select>
         </label>
 
-        <label>
+        {rankable && <label>
           Min Score: {filters.minScore}
           <input
             type="range"
@@ -121,13 +129,14 @@ export function ProposalList({
             value={filters.minScore}
             onChange={handleInputChange}
           />
-        </label>
+        </label>}
 
         <label>
           Sort By
           <select name="sortBy" value={filters.sortBy} onChange={handleSelectChange}>
-            <option value="score">Score</option>
-            <option value="price">Price</option>
+            <option value="vendor">Vendor</option>
+            {rankable && <option value="score">Score</option>}
+            {rankable && <option value="price">Price</option>}
             <option value="timeline">Timeline</option>
           </select>
         </label>
@@ -157,17 +166,17 @@ export function ProposalList({
       ) : (
         <div className="proposal-grid">
           {proposals.map((proposal) => {
-            const score = getAverageScore(proposal);
-            const selected = selectedIds.includes(proposal.id);
+            const score = rankable && proposal.scores.overallScore != null ? Math.round(proposal.scores.overallScore) : null;
+            const selected = selectedIds.includes(proposal.proposalId);
             return (
               <div
-                key={proposal.id}
+                key={proposal.proposalId}
                 className={`proposal-card ${selected ? 'proposal-card-selected' : ''}`}
               >
                 <div className="proposal-card-header">
                   <div>
-                    <h3>{proposal.vendor_name}</h3>
-                    <p className="text-muted">{proposal.vendor_email}</p>
+                    <h3>{proposal.vendorName}</h3>
+                    <p className="text-muted">{proposal.vendorCompany}</p>
                   </div>
                   <span
                     className={`status-chip ${statusClass[proposal.status] ?? ''}`}
@@ -179,15 +188,15 @@ export function ProposalList({
                 <div className="proposal-card-body">
                   <div className="proposal-stat">
                     <strong>Pricing</strong>
-                    <span>{formatCurrency(proposal.total_price, proposal.currency)}</span>
+                    <span>{proposal.pricing.totalPrice || 'Missing'}</span>
                   </div>
-                  {proposal.timeline_weeks && (
+                  {proposal.terms.deliveryTerms && (
                     <div className="proposal-stat">
                       <strong>Timeline</strong>
-                      <span>{proposal.timeline_weeks} weeks</span>
+                      <span>{proposal.terms.deliveryTerms}</span>
                     </div>
                   )}
-                  <div className="proposal-scorebar">
+                  {score !== null && <div className="proposal-scorebar">
                     <div className="proposal-scorebar-label">
                       <strong>Score</strong>
                       <span>{score}/100</span>
@@ -198,14 +207,21 @@ export function ProposalList({
                         style={{ width: `${score}%` }}
                       />
                     </div>
-                  </div>
-                  {proposal.summary && <p className="proposal-summary">{proposal.summary}</p>}
+                  </div>}
+                  <details>
+                    <summary>Source text</summary>
+                    <pre>{proposal.sourceText || 'No source available.'}</pre>
+                    {canEdit && proposal.vendorAvailable && proposal.verified === false && proposal.sourceText &&
+                      ['submitted','accepted','under_review'].includes(proposal.status) &&
+                      <button className="btn btn-secondary" disabled={saving} onClick={() => verify(proposal)}>Confirm reviewed quote</button>}
+                  </details>
+                  {proposal.extractedData?.summary && <p className="proposal-summary">{proposal.extractedData?.summary}</p>}
                 </div>
 
                 <div className="proposal-card-footer">
                   <button
                     className="btn btn-secondary"
-                    onClick={() => onToggleSelect(proposal.id)}
+                    onClick={() => onToggleSelect(proposal.proposalId)}
                     type="button"
                   >
                     {selected ? 'Remove from comparison' : 'Add to comparison'}

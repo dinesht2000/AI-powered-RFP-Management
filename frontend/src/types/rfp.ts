@@ -17,16 +17,17 @@ export interface CreateRFPInput {
   description?: string;
   rfp_number: string;
   status?: RFPStatus;
-  due_date?: string;
+  due_date?: string | null;
   created_by?: string;
 }
 
 export interface UpdateRFPInput {
+  expectedUpdatedAt?: string;
   title?: string;
   description?: string;
   rfp_number?: string;
   status?: RFPStatus;
-  due_date?: string;
+  due_date?: string | null;
   created_by?: string;
 }
 

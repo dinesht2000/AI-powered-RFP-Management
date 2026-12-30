@@ -1,28 +1,20 @@
+import { z } from 'zod';
 import { AIService } from './aiService';
 import { ComparisonService, ProposalComparisonResult } from './comparisonService';
 
-/**
- * AI-generated recommendation for an RFP
- */
-export interface ProposalRecommendation {
-  recommendedProposalId?: string | null;
-  recommendedVendorName?: string | null;
-  recommendationReason: string;
-  summary: string;
-  keyFindings: string[];
-  strengths: Array<{
-    proposalId: string;
-    vendorName: string;
-    strengths: string[];
-  }>;
-  weaknesses: Array<{
-    proposalId: string;
-    vendorName: string;
-    weaknesses: string[];
-  }>;
-  considerations: string[];
-  nextSteps: string[];
-}
+const assessment = z.object({ proposalId:z.string(), vendorName:z.string() });
+const recommendationSchema = z.object({
+  recommendedProposalId: z.string().nullish(),
+  recommendedVendorName: z.string().nullish(),
+  recommendationReason: z.string().min(1),
+  summary: z.string().min(1),
+  keyFindings: z.array(z.string()),
+  strengths: z.array(assessment.extend({strengths:z.array(z.string())})),
+  weaknesses: z.array(assessment.extend({weaknesses:z.array(z.string())})),
+  considerations: z.array(z.string()),
+  nextSteps: z.array(z.string()),
+});
+export type ProposalRecommendation = z.infer<typeof recommendationSchema>;
 
 /**
  * Service for generating AI-powered recommendations
@@ -175,18 +167,20 @@ Provide your response as a JSON object with the following structure:
     // Get comparison data
     const comparison = await this.comparisonService.compareProposals(rfpId);
 
-    if (comparison.totalProposals === 0) {
+    if (comparison.rankingBlockedReason || comparison.totalProposals === 0) {
       return {
-        recommendationReason: 'No proposals have been submitted for this RFP yet.',
-        summary: 'No proposals available for comparison.',
-        keyFindings: ['No proposals have been received for this RFP.'],
+        recommendationReason: comparison.rankingBlockedReason ?? 'No proposals have been submitted for this RFP yet.',
+        summary: comparison.rankingBlockedReason ?? 'No proposals available for comparison.',
+        keyFindings: [comparison.rankingBlockedReason ?? 'No proposals have been received for this RFP.'],
         strengths: [],
         weaknesses: [],
         considerations: ['Wait for proposals to be submitted before generating recommendations.'],
-        nextSteps: ['Monitor for incoming proposals.', 'Send reminders to vendors if needed.'],
+        nextSteps: comparison.rankingBlockedReason ? ['Verify vendors, status and quote totals.'] : ['Monitor for incoming proposals.', 'Send reminders to vendors if needed.'],
       };
     }
 
+    comparison.proposals = comparison.proposals.filter(p => p.status !== 'rejected');
+    comparison.totalProposals = comparison.proposals.length;
     // Format comparison data for AI
     const comparisonText = this.formatComparisonDataForAI(comparison);
 
@@ -202,44 +196,17 @@ Please provide a detailed analysis and recommendation based on this comparison d
       const systemPrompt = this.getSystemPrompt();
       const aiResponse = await this.aiService.generateCompletion(userPrompt, systemPrompt);
 
-      // Parse AI response
-      let parsedResponse: any;
-      try {
-        // Clean the response - remove markdown code blocks if present
-        let cleanedResponse = aiResponse.trim();
-        cleanedResponse = cleanedResponse.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
-        cleanedResponse = cleanedResponse.trim();
-
-        // Try to extract JSON object if there's extra text
-        const jsonMatch = cleanedResponse.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          parsedResponse = JSON.parse(jsonMatch[0]);
-        } else {
-          parsedResponse = JSON.parse(cleanedResponse);
-        }
-      } catch (parseError) {
-        // If parsing fails, create a fallback recommendation
-        console.warn('Failed to parse AI response, using fallback recommendation:', parseError);
-        return this.generateFallbackRecommendation(comparison);
-      }
-
-      // Validate and format response
-      const recommendation: ProposalRecommendation = {
-        recommendedProposalId: parsedResponse.recommendedProposalId || null,
-        recommendedVendorName: parsedResponse.recommendedVendorName || null,
-        recommendationReason: parsedResponse.recommendationReason || 'Analysis completed.',
-        summary: parsedResponse.summary || 'Recommendation generated based on proposal comparison.',
-        keyFindings: Array.isArray(parsedResponse.keyFindings) ? parsedResponse.keyFindings : [],
-        strengths: Array.isArray(parsedResponse.strengths) ? parsedResponse.strengths : [],
-        weaknesses: Array.isArray(parsedResponse.weaknesses) ? parsedResponse.weaknesses : [],
-        considerations: Array.isArray(parsedResponse.considerations) ? parsedResponse.considerations : [],
-        nextSteps: Array.isArray(parsedResponse.nextSteps) ? parsedResponse.nextSteps : [],
+      const json = aiResponse.match(/\{[\s\S]*\}/)?.[0] ?? '';
+      const result = recommendationSchema.parse(JSON.parse(json));
+      const vendorFor = (id: string) => {
+        const bid = comparison.proposals.find(p => p.proposalId === id);
+        if (!bid) throw new Error('Unknown proposal in recommendation');
+        return bid.vendorCompany || bid.vendorName;
       };
-
-      return recommendation;
-    } catch (error) {
-      console.error('Error generating AI recommendation:', error);
-      // Return fallback recommendation if AI fails
+      result.recommendedVendorName = result.recommendedProposalId ? vendorFor(result.recommendedProposalId) : null;
+      for (const row of [...result.strengths, ...result.weaknesses]) row.vendorName = vendorFor(row.proposalId);
+      return result;
+    } catch {
       return this.generateFallbackRecommendation(comparison);
     }
   }
@@ -330,7 +297,7 @@ Please provide a detailed analysis and recommendation based on this comparison d
       recommendedProposalId: topProposal?.proposalId || null,
       recommendedVendorName: topProposal?.vendorCompany || null,
       recommendationReason,
-      summary: `Analyzed ${comparison.totalProposals} proposals. ${topProposal ? `Top recommendation: ${topProposal.vendorCompany}` : 'No clear recommendation available.'}`,
+      summary: `Rule-based fallback. Analyzed ${comparison.totalProposals} proposals. ${topProposal ? `Top recommendation: ${topProposal.vendorCompany}` : 'No clear recommendation available.'}`,
       keyFindings,
       strengths,
       weaknesses,

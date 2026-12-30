@@ -1,4 +1,8 @@
 import { Request, Response } from 'express';
+import { z } from 'zod';
+import { RFPModel, RFPVendorModel } from '../models/RFP';
+import { VendorModel } from '../models/Vendor';
+import { recordInvitations } from './vendorController';
 import { EmailReceiverService } from '../services/emailReceiverService';
 import { EmailLogModel } from '../models/EmailLog';
 
@@ -9,34 +13,26 @@ let emailReceiverService: EmailReceiverService | null = null;
  * Initialize email receiver service with configuration from environment variables
  */
 export function initializeEmailReceiver(): void {
-  const imapConfig = {
-    host: process.env.IMAP_HOST,
-    port: Number(process.env.IMAP_PORT) || 993,
-    secure: process.env.IMAP_SECURE !== 'false',
-    auth: {
-      user: process.env.IMAP_USER,
-      pass: process.env.IMAP_PASS,
-    },
-    mailbox: process.env.IMAP_MAILBOX || 'INBOX',
-  };
-
-  if (imapConfig.host && imapConfig.auth.user && imapConfig.auth.pass) {
-    emailReceiverService = new EmailReceiverService({ imap: imapConfig });
-    console.log("EmailReceiverService initialized");
-    console.log("IMAP Config:", {
-      host: imapConfig.host,
-      port: imapConfig.port,
-      secure: imapConfig.secure,
-      user: imapConfig.auth.user,
-      mailbox: imapConfig.mailbox,
-    });
-  } else {
+  const { IMAP_HOST: host, IMAP_USER: user, IMAP_PASS: pass } = process.env;
+  if (!host || !user || !pass) {
     console.warn("IMAP configuration incomplete. Missing:", {
-      host: !imapConfig.host,
-      user: !imapConfig.auth.user,
-      pass: !imapConfig.auth.pass,
+      host: !host,
+      user: !user,
+      pass: !pass,
     });
+    return;
   }
+
+  emailReceiverService = new EmailReceiverService({
+    imap: {
+      host,
+      port: Number(process.env.IMAP_PORT) || 993,
+      secure: process.env.IMAP_SECURE !== 'false',
+      auth: { user, pass },
+      mailbox: process.env.IMAP_MAILBOX || 'INBOX',
+    },
+  });
+  console.log("EmailReceiverService initialized");
 }
 
 
@@ -62,7 +58,11 @@ export const checkEmails = async (req: Request, res: Response): Promise<void> =>
     const limitParam = req.query.limit as string;
 
     const since = sinceParam ? new Date(sinceParam) : undefined;
-    const limit = limitParam ? parseInt(limitParam, 10) : undefined;
+    const limit = limitParam ? Number(limitParam) : 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100 || (since && !Number.isFinite(since.getTime()))) {
+      res.status(400).json({ error: 'Use a valid date and a limit of 1–100.' });
+      return;
+    }
 
     // Check and process emails
     const processedEmails = await emailReceiverService.checkAndProcessEmails(since, limit);
@@ -94,64 +94,33 @@ export const checkEmails = async (req: Request, res: Response): Promise<void> =>
   }
 };
 
-/**
- * Webhook endpoint for email services (SendGrid, Resend, etc.)
- * POST /api/emails/webhook
- */
+const objectId = z.string().regex(/^[a-f0-9]{24}$/i);
+const inbound = z.object({
+  from: z.union([z.email(), z.object({ address: z.email(), name: z.string().optional() })]),
+  to: z.union([z.email(), z.array(z.email())]).optional(),
+  subject: z.string().trim().min(1).max(1000),
+  body: z.string().trim().min(1),
+  html: z.string().optional(),
+  date: z.string().pipe(z.coerce.date()).optional(),
+  message_id: z.string().trim().min(1).max(1000).optional(),
+  attachments: z.array(z.object({
+    filename: z.string(), contentType: z.string(), size: z.number().nonnegative(),
+  })).optional(),
+});
+
+// Only authenticated administrators may relay webhook data.
 export const emailWebhook = async (req: Request, res: Response): Promise<void> => {
-  try {
-    // This is a placeholder for webhook integration
-    // Different email services have different webhook formats
-    // You'll need to adapt this based on your email service provider
-
-    const emailData = req.body;
-
-    // Example for SendGrid webhook format
-    if (emailData.from && emailData.text) {
-      if (!emailReceiverService) {
-        emailReceiverService = new EmailReceiverService();
-      }
-
-      const processed = await emailReceiverService.processManualEmail({
-        from: {
-          name: emailData.from_name,
-          address: emailData.from,
-        },
-        to: Array.isArray(emailData.to) ? emailData.to : [emailData.to],
-        subject: emailData.subject || '',
-        body: emailData.text || emailData.text_plain || '',
-        html: emailData.html || emailData.text_html,
-        date: emailData.date ? new Date(emailData.date) : new Date(),
-        messageId: emailData.message_id || emailData['Message-Id'],
-        attachments: emailData.attachments?.map((att: any) => ({
-          filename: att.filename || att.name,
-          contentType: att.type || att.content_type,
-          size: att.size || 0,
-        })),
-      });
-
-      res.status(200).json({
-        message: 'Email processed successfully',
-        data: {
-          email_id: processed.emailLog.id,
-          matched: processed.matched,
-          rfp_id: processed.rfpId,
-          vendor_id: processed.vendorId,
-        },
-      });
-      return;
-    }
-
-    // Generic webhook format
-    res.status(400).json({
-      error: 'Invalid webhook format. Expected email data with from, subject, and body fields.',
-    });
-  } catch (error) {
-    console.error('Error processing webhook:', error);
-    res.status(500).json({
-      error: error instanceof Error ? error.message : 'Failed to process webhook',
-    });
-  }
+  const data = req.body || {};
+  req.body = {
+    ...data, body: data.text || data.text_plain || data.body,
+    html: data.html || data.text_html, message_id: data.message_id || data['Message-Id'],
+    from: data.from_name ? { name: data.from_name, address: data.from } : data.from,
+    attachments: Array.isArray(data.attachments) ? data.attachments.map((item: Record<string, unknown>) => ({
+      filename: item?.filename || item?.name, contentType: item?.type || item?.content_type || item?.contentType,
+      size: item?.size ?? 0,
+    })) : data.attachments,
+  };
+  await uploadEmail(req, res);
 };
 
 /**
@@ -160,14 +129,12 @@ export const emailWebhook = async (req: Request, res: Response): Promise<void> =
  */
 export const uploadEmail = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { from, to, subject, body, html, date, message_id, attachments } = req.body;
-
-    if (!from || !subject || !body) {
-      res.status(400).json({
-        error: 'Missing required fields: from, subject, body',
-      });
+    const parsed = inbound.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid sender, subject, body and email metadata.' });
       return;
     }
+    const { from, to, subject, body, html, date, message_id, attachments } = parsed.data;
 
     if (!emailReceiverService) {
       emailReceiverService = new EmailReceiverService();
@@ -215,23 +182,17 @@ export const uploadEmail = async (req: Request, res: Response): Promise<void> =>
  */
 export const getReceivedEmails = async (req: Request, res: Response): Promise<void> => {
   try {
-    const rfpId = req.query.rfp_id as string;
-    const vendorId = req.query.vendor_id as string;
-    const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
-
-    let emails;
-
-    if (rfpId) {
-      emails = await EmailLogModel.findByRFPId(rfpId);
-    } else if (vendorId) {
-      emails = await EmailLogModel.findByVendorId(vendorId);
-    } else {
-      emails = await EmailLogModel.findByStatus('received');
+    const query = z.object({
+      rfp_id: objectId.optional(), vendor_id: objectId.optional(),
+      limit: z.coerce.number().int().min(1).max(500).optional(),
+    }).safeParse(req.query);
+    if (!query.success) {
+      res.status(400).json({ error: 'Invalid inbox filter.' });
+      return;
     }
-
-    if (limit) {
-      emails = emails.slice(0, limit);
-    }
+    const { limit, ...filters } = query.data;
+    const emails = await EmailLogModel.find({ ...filters, status: 'received' })
+      .sort({ received_at: -1 }).limit(limit || 0).select('-raw_email_data');
 
     res.status(200).json({
       message: 'Received emails retrieved successfully',
@@ -240,6 +201,7 @@ export const getReceivedEmails = async (req: Request, res: Response): Promise<vo
         emails: emails.map((email) => ({
           id: email.id,
           rfp_id: email.rfp_id,
+          proposal_id: email.proposal_id,
           vendor_id: email.vendor_id,
           sender_email: email.sender_email,
           sender_name: email.sender_name,
@@ -288,6 +250,7 @@ export const getReceivedEmailById = async (req: Request, res: Response): Promise
       message: 'Email retrieved successfully',
       data: {
         id: email.id,
+        proposal_id: email.proposal_id,
         rfp_id: email.rfp_id,
         vendor_id: email.vendor_id,
         sender_email: email.sender_email,
@@ -309,3 +272,63 @@ export const getReceivedEmailById = async (req: Request, res: Response): Promise
   }
 };
 
+export const matchEmail = async (req: Request, res: Response): Promise<void> => {
+  const input = z.object({ rfp_id: objectId, vendor_id: objectId }).safeParse(req.body);
+  if (!input.success || !objectId.safeParse(req.params.id).success) {
+    res.status(400).json({ error: 'Provide valid message, RFP and vendor IDs.' });
+    return;
+  }
+  try {
+    const { rfp_id, vendor_id } = input.data;
+    const [vendor, rfp, link] = await Promise.all([
+      VendorModel.findById(vendor_id),
+      RFPModel.exists({ _id: rfp_id, status: { $in: ['sent', 'in_review'] } }),
+      RFPVendorModel.exists({ rfp_id, vendor_id, status: { $in: ['invited', 'accepted'] } }),
+    ]);
+    const result = rfp && vendor && link && await EmailLogModel.updateOne({
+      _id: req.params.id, status: 'received', proposal_id: null, $or: [{rfp_id:null},{rfp_id,vendor_id:null}],
+      sender_email: vendor.email.toLowerCase(),
+    }, { rfp_id, vendor_id, actor: res.locals.user.username, email_type: 'vendor_response' }, {collation:{locale:'en',strength:2}});
+    if (!result?.matchedCount) {
+      res.status(409).json({ error: 'Choose an open RFP and its invited sender for an unmatched message.' });
+      return;
+    }
+    res.json({ data: { id: req.params.id, rfp_id, vendor_id } });
+  } catch {
+    res.status(503).json({ error: 'Could not save the match.' });
+  }
+};
+
+export const reconcileDelivery = async (req: Request, res: Response): Promise<void> => {
+  const input = z.object({
+    status: z.enum(['sent', 'failed']), evidence: z.string().trim().min(1).max(500),
+  }).safeParse(req.body);
+  if (!input.success || !objectId.safeParse(req.params.id).success) {
+    res.status(400).json({ error: 'Provide the log ID, confirmed status and provider evidence.' });
+    return;
+  }
+  try {
+    const { status, evidence } = input.data;
+    const actor = res.locals.user.username;
+    const log = await EmailLogModel.findOneAndUpdate({
+      _id: req.params.id, recipient_email: { $ne: null }, dedupe_key: {$exists:true},
+      $or: [
+        {status:'pending', created_at: { $lt: new Date(Date.now() - 10 * 60 * 1000) }},
+        ...(status === 'failed' ? [{status:'failed'}] : []),
+      ],
+    }, {
+      $set: { status, error_message: `Reviewed by ${actor}: ${evidence}` },
+      ...(status === 'failed' ? { $unset: { dedupe_key: 1 } } : {}),
+    }, { new: true });
+    if (!log) {
+      res.status(409).json({ error: 'Verify a failed send or wait ten minutes before reconciling an unconfirmed send.' });
+      return;
+    }
+    if (status === 'sent' && log.rfp_id && log.vendor_id) {
+      await recordInvitations(String(log.rfp_id), [String(log.vendor_id)], actor);
+    }
+    res.json({ data: { id: log.id, status } });
+  } catch {
+    res.status(503).json({ error: 'Review the latest delivery log before retrying.' });
+  }
+};

@@ -1,22 +1,19 @@
 #!/usr/bin/env node
-/**
- * Comprehensive demo seed script to populate multiple vendors, RFPs, and proposals.
- * Usage:
- *    cd frontend && API_BASE_URL=http://localhost:4000/api node scripts/seed-demo.mjs
- * 
- * This script creates:
- * - 5 vendors with diverse profiles
- * - 4 RFPs with different statuses and scenarios
- * - Simulates email sending for demo purposes
- */
-
-const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:4000/api';
+// Set RFP_USERNAME and RFP_TOKEN for a local buyer or admin before running npm run seed:demo.
+const { RFP_USERNAME, RFP_TOKEN, API_BASE_URL = 'http://localhost:5500/api' } = process.env;
+if (!RFP_USERNAME || !RFP_TOKEN) throw new Error('Set RFP_USERNAME and RFP_TOKEN first.');
+const url = new URL(API_BASE_URL);
+if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+  throw new Error('The demo seed only writes to a local API.');
+}
+const Authorization = 'Basic ' + Buffer.from(RFP_USERNAME + ':' + RFP_TOKEN).toString('base64');
 
 // Helper function to make API calls
 async function apiCall(endpoint, method = 'GET', body = null) {
   const options = {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/json', Authorization },
   };
   
   if (body) {
@@ -37,7 +34,7 @@ async function apiCall(endpoint, method = 'GET', body = null) {
 const vendors = [
   {
     name: 'Sarah Chen',
-    email: 'sarah.chen@techsolutions.com',
+    email: 'sarah.chen@example.invalid',
     company_name: 'TechSolutions Inc.',
     phone: '+1-415-555-0100',
     address: '123 Innovation Drive, San Francisco, CA 94105',
@@ -47,7 +44,7 @@ const vendors = [
   },
   {
     name: 'Michael Rodriguez',
-    email: 'm.rodriguez@globalnetworks.io',
+    email: 'm.rodriguez@example.invalid',
     company_name: 'Global Networks LLC',
     phone: '+1-212-555-0200',
     address: '456 Business Plaza, New York, NY 10001',
@@ -57,7 +54,7 @@ const vendors = [
   },
   {
     name: 'Priya Patel',
-    email: 'priya@cloudinfra.com',
+    email: 'priya@example.invalid',
     company_name: 'Cloud Infrastructure Partners',
     phone: '+1-310-555-0300',
     address: '789 Tech Boulevard, Los Angeles, CA 90001',
@@ -67,7 +64,7 @@ const vendors = [
   },
   {
     name: 'David Kim',
-    email: 'david.kim@securenetworks.com',
+    email: 'david.kim@example.invalid',
     company_name: 'Secure Networks Corp',
     phone: '+1-206-555-0400',
     address: '321 Security Way, Seattle, WA 98101',
@@ -77,7 +74,7 @@ const vendors = [
   },
   {
     name: 'Emma Thompson',
-    email: 'emma@enterpriseit.com',
+    email: 'emma@example.invalid',
     company_name: 'Enterprise IT Solutions',
     phone: '+1-617-555-0500',
     address: '654 Corporate Center, Boston, MA 02101',
@@ -130,6 +127,8 @@ async function seed() {
   const createdRfps = [];
   
   try {
+    const {data} = await apiCall('/session');
+    if (!['buyer', 'admin'].includes(data.role)) throw new Error('A buyer or admin account is required.');
     // Create vendors
     console.log('📦 Creating vendors...');
     for (const vendor of vendors) {
@@ -157,46 +156,6 @@ async function seed() {
     }
     
     console.log(`\n✅ Created ${createdRfps.length} RFPs\n`);
-    
-    // Simulate sending RFP to vendors (for demo purposes)
-    if (createdRfps.length > 0 && createdVendors.length > 0) {
-      const firstRfp = createdRfps[0];
-      const activeVendors = createdVendors.filter(v => v.status === 'active').slice(0, 3);
-      
-      if (activeVendors.length > 0) {
-        console.log(`📧 Simulating RFP email send for ${firstRfp.rfp_number}...`);
-        try {
-          const emailPayload = {
-            vendorIds: activeVendors.map(v => v.id),
-            subject: `Invitation to Submit Proposal: ${firstRfp.rfp_number}`,
-            body: `Hello {vendor_name},
-
-We are pleased to invite you to submit a proposal for ${firstRfp.rfp_number}: ${firstRfp.title}.
-
-${firstRfp.description}
-
-Please review the attached RFP document and submit your proposal by ${new Date(firstRfp.due_date).toLocaleDateString()}.
-
-If you have any questions, please contact our procurement team.
-
-Best regards,
-IREDA Procurement Team`,
-            rfpId: firstRfp.id,
-          };
-          
-          const emailResponse = await apiCall('/vendors/send-rfp', 'POST', emailPayload);
-          console.log(`  ✅ Sent RFP invitations to ${activeVendors.length} vendors`);
-          if (emailResponse.data?.logs) {
-            emailResponse.data.logs.forEach(log => {
-              console.log(`    - ${log.vendor_name}: ${log.status}`);
-            });
-          }
-        } catch (error) {
-          console.warn(`  ⚠️  Failed to send RFP emails: ${error.message}`);
-          console.log(`  ℹ️  Note: Email sending may require backend email service configuration`);
-        }
-      }
-    }
     
     // Summary
     console.log('\n' + '='.repeat(60));

@@ -1,311 +1,68 @@
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Session } from '../session';
+import { useContext, useState } from 'react';
 import { api } from '../services/api';
-import type { RFP, RFPExtractedData, CreateRFPInput } from '../types/rfp';
+import type { GenerateRFPResponse } from '../types/rfp';
 import { formatApiError } from '../utils/errors';
-
-interface RFPCreationState {
-  step: 'input' | 'review' | 'success';
-  naturalLanguageInput: string;
-  generatedRFP: RFP | null;
-  extractedData: RFPExtractedData | null;
-  formData: CreateRFPInput | null;
-  loading: boolean;
-  error: string | null;
-}
+import { RFPForm } from './RFPForm';
 
 export function RFPCreation() {
-  const navigate = useNavigate();
+  const [brief, setBrief] = useState('');
+  const [manual, setManual] = useState(!!useContext(Session).localMailpit);
+  const [generated, setGenerated] = useState<GenerateRFPResponse['data']>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
-  const [state, setState] = useState<RFPCreationState>({
-    step: 'input',
-    naturalLanguageInput: '',
-    generatedRFP: null,
-    extractedData: null,
-    formData: null,
-    loading: false,
-    error: null,
-  });
-
-  const handleNaturalLanguageSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    
-    if (!state.naturalLanguageInput.trim()) {
-      setState((prev) => ({ ...prev, error: 'Please enter a description' }));
-      return;
-    }
-
-    setState((prev) => ({ ...prev, loading: true, error: null }));
-
+  async function generate(event: React.FormEvent) {
+    event.preventDefault();
+    if (!brief.trim()) return;
+    setBusy(true);
+    setError('');
     try {
-      const response = await api.generateRFPFromNaturalLanguage(
-        state.naturalLanguageInput
-      );
-
-      const formData: CreateRFPInput = {
-        title: response.data.rfp.title,
-        description: response.data.rfp.description || undefined,
-        rfp_number: response.data.rfp.rfp_number,
-        status: response.data.rfp.status,
-        due_date: response.data.rfp.due_date || undefined,
-      };
-
-      setState((prev) => ({
-        ...prev,
-        step: 'review',
-        generatedRFP: response.data.rfp,
-        extractedData: response.data.extractedData,
-        formData,
-        loading: false,
-      }));
-    } catch (error) {
-      setState((prev) => ({
-        ...prev,
-        loading: false,
-        error: formatApiError(error, 'Failed to generate RFP'),
-      }));
+      const { data } = await api.generateRFPFromNaturalLanguage(brief.trim());
+      setGenerated(data);
+    } catch (err) {
+      setError(formatApiError(err, 'Generation failed.') + ' You can continue manually with this brief.');
+    } finally {
+      setBusy(false);
     }
-  };
-
-  const handleFormChange = (field: keyof CreateRFPInput, value: string) => {
-    if (!state.formData) return;
-
-    setState((prev) => ({
-      ...prev,
-      formData: {
-        ...prev.formData!,
-        [field]: value,
-      },
-    }));
-  };
-
-  const handleSave = async () => {
-    if (!state.formData) return;
-
-    setState((prev) => ({ ...prev, loading: true, error: null }));
-
-    try {
-      // If we have a generated RFP, update it; otherwise create new
-      if (state.generatedRFP) {
-        await api.updateRFP(state.generatedRFP.id, state.formData);
-      } else {
-        await api.createRFP(state.formData);
-      }
-
-      setState((prev) => ({
-        ...prev,
-        step: 'success',
-        loading: false,
-      }));
-
-      // Navigate to RFP list after 2 seconds
-      setTimeout(() => {
-        navigate('/rfps');
-      }, 2000);
-    } catch (error) {
-      setState((prev) => ({
-        ...prev,
-        loading: false,
-        error: formatApiError(error, 'Failed to save RFP'),
-      }));
-    }
-  };
-
-  const handleReset = () => {
-    setState({
-      step: 'input',
-      naturalLanguageInput: '',
-      generatedRFP: null,
-      extractedData: null,
-      formData: null,
-      loading: false,
-      error: null,
-    });
-  };
-
-  if (state.step === 'success') {
-    return (
-      <div className="rfp-creation">
-        <div className="success-message">
-          <h2>✅ RFP Created Successfully!</h2>
-          <p>Redirecting to RFP list...</p>
-        </div>
-      </div>
-    );
   }
 
-  if (state.step === 'review' && state.formData) {
-    return (
-      <div className="rfp-creation">
-        <div className="rfp-creation-header">
-          <h1>Review and Edit RFP</h1>
-          <p className="subtitle">Review the AI-generated RFP and make any necessary changes</p>
-        </div>
-
-        {state.error && (
-          <div className="error-message">{state.error}</div>
-        )}
-
-        <div className="rfp-review-container">
-          {state.extractedData && (
-            <div className="extracted-data-panel">
-              <h3>Extracted Information</h3>
-              {state.extractedData.budget && (
-                <div className="extracted-item">
-                  <strong>Budget:</strong> {state.extractedData.budget}
-                </div>
-              )}
-              {state.extractedData.requirements && state.extractedData.requirements.length > 0 && (
-                <div className="extracted-item">
-                  <strong>Requirements:</strong>
-                  <ul>
-                    {state.extractedData.requirements.map((req, idx) => (
-                      <li key={idx}>{req}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {state.extractedData.terms && (
-                <div className="extracted-item">
-                  <strong>Terms:</strong> {state.extractedData.terms}
-                </div>
-              )}
-            </div>
-          )}
-
-          <form className="rfp-form" onSubmit={(e) => { e.preventDefault(); handleSave(); }}>
-            <div className="form-group">
-              <label htmlFor="title">Title *</label>
-              <input
-                id="title"
-                type="text"
-                value={state.formData.title}
-                onChange={(e) => handleFormChange('title', e.target.value)}
-                required
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="rfp_number">RFP Number *</label>
-              <input
-                id="rfp_number"
-                type="text"
-                value={state.formData.rfp_number}
-                onChange={(e) => handleFormChange('rfp_number', e.target.value)}
-                required
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="description">Description</label>
-              <textarea
-                id="description"
-                value={state.formData.description || ''}
-                onChange={(e) => handleFormChange('description', e.target.value)}
-                rows={8}
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="status">Status</label>
-              <select
-                id="status"
-                value={state.formData.status || 'draft'}
-                onChange={(e) => handleFormChange('status', e.target.value)}
-              >
-                <option value="draft">Draft</option>
-                <option value="sent">Sent</option>
-                <option value="in_review">In Review</option>
-                <option value="closed">Closed</option>
-                <option value="cancelled">Cancelled</option>
-              </select>
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="due_date">Due Date</label>
-              <input
-                id="due_date"
-                type="date"
-                value={state.formData.due_date ? new Date(state.formData.due_date).toISOString().split('T')[0] : ''}
-                onChange={(e) => handleFormChange('due_date', e.target.value)}
-              />
-            </div>
-
-            <div className="form-actions">
-              <button
-                type="button"
-                onClick={handleReset}
-                className="btn btn-secondary"
-                disabled={state.loading}
-              >
-                Start Over
-              </button>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={state.loading}
-              >
-                {state.loading ? 'Saving...' : 'Save RFP'}
-              </button>
-            </div>
-          </form>
-        </div>
-      </div>
-    );
-  }
-
+  const extracted = generated?.extractedData;
   return (
     <div className="rfp-creation">
       <div className="rfp-creation-header">
-        <h1>Create New RFP</h1>
-        <p className="subtitle">
-          Describe your procurement needs in natural language, and our AI will help structure it into an RFP
-        </p>
+        <h1>{generated ? 'Review saved draft' : 'New RFP'}</h1>
+        <p className="subtitle">Review the scope and deadline before preparing vendor invitations.</p>
       </div>
-
-      {state.error && (
-        <div className="error-message">{state.error}</div>
+      {manual || generated ? (
+        <div className={generated ? 'rfp-review-container' : undefined}>
+          {generated && (
+            <aside className="extracted-data-panel">
+              <h3>Original brief</h3>
+              <p>{brief}</p>
+              {extracted?.budget && <p><strong>Budget</strong> {extracted.budget}</p>}
+              {extracted?.requirements && <ul>{extracted.requirements.map((item, i) => <li key={i}>{item}</li>)}</ul>}
+              {extracted?.terms && <p><strong>Terms</strong> {extracted.terms}</p>}
+            </aside>
+          )}
+          <RFPForm rfp={generated?.rfp} description={brief} />
+        </div>
+      ) : (
+        <form className="natural-language-form" onSubmit={generate}>
+          <div className="form-group">
+            <label htmlFor="brief">Describe your procurement needs</label>
+            <textarea id="brief" value={brief} onChange={event => setBrief(event.target.value)}
+              placeholder="Include quantities, technical requirements, budget and due date."
+              rows={8} disabled={busy} maxLength={100000} />
+            <p className="form-hint">Generating sends this brief to the configured AI provider and saves a draft. No invitations go out.</p>
+          </div>
+          {error && <p role="alert" className="error-message">{error}</p>}
+          <div className="form-actions">
+            <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => setManual(true)}>Write manually</button>
+            <button className="btn btn-primary" type="submit" disabled={busy || !brief.trim()}>{busy ? 'Generating…' : 'Generate draft'}</button>
+          </div>
+        </form>
       )}
-
-      <form className="natural-language-form" onSubmit={handleNaturalLanguageSubmit}>
-        <div className="form-group">
-          <label htmlFor="naturalLanguageInput">
-            Describe your procurement needs
-          </label>
-          <textarea
-            id="naturalLanguageInput"
-            value={state.naturalLanguageInput}
-            onChange={(e) =>
-              setState((prev) => ({ ...prev, naturalLanguageInput: e.target.value }))
-            }
-            placeholder="e.g., I need to procure laptops and monitors for our new office. We need 50 laptops with at least 16GB RAM, SSD storage, and 50 27-inch monitors. Budget is around $75,000. We need delivery within 30 days."
-            rows={10}
-            required
-            disabled={state.loading}
-          />
-          <p className="form-hint">
-            Include details like quantity, specifications, budget, timeline, and any special requirements
-          </p>
-        </div>
-
-        <div className="form-actions">
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={state.loading || !state.naturalLanguageInput.trim()}
-          >
-            {state.loading ? (
-              <>
-                <span className="spinner"></span>
-                Generating RFP...
-              </>
-            ) : (
-              'Generate RFP'
-            )}
-          </button>
-        </div>
-      </form>
     </div>
   );
 }
-

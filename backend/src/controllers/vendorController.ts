@@ -1,9 +1,7 @@
+import { z } from "zod";
 import { Request, Response } from "express";
 import {
   VendorModel,
-  Vendor,
-  CreateVendorInput,
-  UpdateVendorInput,
   VendorStatus,
 } from "../models/Vendor";
 import { EmailLogModel, EmailLog } from "../models/EmailLog";
@@ -101,28 +99,30 @@ export const getVendorById = async (
  * Create a new vendor
  * POST /api/vendors
  */
+const vendorFields = z.object({
+  name: z.string().trim().min(1).max(250).regex(/^[^\r\n]+$/),
+  email: z.string().trim().toLowerCase().pipe(z.email()),
+  company_name: z.string().trim().min(1).max(250),
+  phone: z.string().max(100).optional(),
+  address: z.string().max(2000).optional(),
+  website: z.string().max(2000).optional(),
+  contact_person: z.string().max(250).optional(),
+  status: z.enum(["active", "inactive", "pending"]).optional(),
+});
+
 export const createVendor = async (
   req: Request,
   res: Response
 ): Promise<void> => {
   try {
-    const input: CreateVendorInput = req.body;
-
-    if (!input.name || !input.email || !input.company_name) {
-      res.status(400).json({
-        error: "name, email, and company_name are required",
-      });
+    const parsed = vendorFields.safeParse(req.body);
+    if (!parsed.success) {
+      const missing = !req.body?.name || !req.body?.email || !req.body?.company_name;
+      res.status(400).json({error: missing ? "name, email, and company_name are required" :
+        parsed.error.issues.some(issue => issue.path[0] === "email") ? "Invalid email format" : "Invalid vendor fields"});
       return;
     }
-
-    // Validate email format
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(input.email)) {
-      res.status(400).json({
-        error: "Invalid email format",
-      });
-      return;
-    }
+    const input = parsed.data;
 
     // Check if vendor with email already exists
     const existingVendor = await VendorModel.findByEmail(input.email);
@@ -157,7 +157,13 @@ export const updateVendor = async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
-    const input: UpdateVendorInput = req.body;
+    const parsed = vendorFields.partial().safeParse(req.body);
+    if (!parsed.success || !Object.keys(parsed.data).length) {
+      res.status(400).json({error: !parsed.success && parsed.error.issues.some(issue => issue.path[0] === "email")
+        ? "Invalid email format" : "Invalid vendor fields"});
+      return;
+    }
+    const input = parsed.data;
 
     // Check if vendor exists
     const existingVendor = await VendorModel.findById(id);
@@ -168,25 +174,9 @@ export const updateVendor = async (
       return;
     }
 
-    // If updating email, validate format and check for conflicts
-    if (input.email) {
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailRegex.test(input.email)) {
-        res.status(400).json({
-          error: "Invalid email format",
-        });
-        return;
-      }
-
-      if (input.email !== existingVendor.email) {
-        const conflictingVendor = await VendorModel.findByEmail(input.email);
-        if (conflictingVendor) {
-          res.status(409).json({
-            error: `Vendor with email ${input.email} already exists`,
-          });
-          return;
-        }
-      }
+    if (input.email && input.email !== existingVendor.email.toLowerCase() && await VendorModel.findByEmail(input.email)) {
+      res.status(409).json({error: `Vendor with email ${input.email} already exists`});
+      return;
     }
 
     const updatedVendor = await VendorModel.update(id, input);
@@ -245,217 +235,109 @@ export const getVendorEmailLogs = async (
   try {
     const vendorId = req.params.id || req.query.vendor_id as string | undefined;
     
-    let emailLogs;
-    if (vendorId) {
-      emailLogs = await EmailLogModel.findByVendorId(vendorId);
-    } else {
-      // Get all sent emails (not received)
-      emailLogs = await EmailLogModel.findByStatus('sent');
-    }
-
-    // Transform to match frontend format
-    const vendorEmailLogs = emailLogs
-      .filter((log) => log.vendor_id) // Only include logs with vendor_id
-      .map((log) => ({
-        id: log.id,
-        vendor_id: log.vendor_id?.toString() || '',
-        vendor_name: log.recipient_name || '',
-        vendor_email: log.recipient_email || '',
-        subject: log.subject,
-        status: (log.status === 'sent' ? 'sent' : log.status === 'failed' ? 'failed' : 'queued') as 'sent' | 'failed' | 'queued' | 'delivered',
-        timestamp: log.sent_at.toISOString(),
-        message: log.error_message || undefined,
-      }));
-
-    res.status(200).json({
-      message: 'Email logs retrieved successfully',
-      data: vendorEmailLogs,
-    });
-  } catch (error) {
-    console.error('Error fetching vendor email logs:', error);
-    res.status(500).json({
-      error: error instanceof Error ? error.message : 'Failed to fetch email logs',
-    });
+    const emails = await EmailLogModel.find({
+      status: { $ne: "received" }, vendor_id: vendorId || { $ne: null },
+    }).select("-body -attachments_json -raw_email_data").sort({ sent_at: -1 });
+    res.json({ data: emails.map(publicLog) });
+  } catch {
+    res.status(500).json({ error: "Failed to fetch email logs" });
   }
 };
 
-/**
- * Send RFP to vendors via email
- * POST /api/vendors/send-rfp
- */
-export const sendRFPToVendors = async (
-  req: Request,
-  res: Response
-): Promise<void> => {
+function publicLog(log: EmailLog) {
+  return {
+    id: log.id, vendor_id: log.vendor_id?.toString(), rfp_id: log.rfp_id?.toString(),
+    vendor_name: log.recipient_name, vendor_email: log.recipient_email,
+    subject: log.subject, status: log.status === "pending" ? "queued" : log.status,
+    timestamp: log.sent_at.toISOString(), message: log.error_message || undefined,
+    message_id: log.message_id,
+  };
+}
+
+const id = z.string().regex(/^[a-f0-9]{24}$/i);
+const recipients = z.array(id).min(1).max(100);
+const sendOptions = z.object({
+  vendorIds: recipients, rfpId: id.optional(),
+  preview: z.array(z.object({ id, name: z.string(), email: z.email() })).max(100).optional(),
+  subject: z.string().trim().min(1).max(250).regex(/^[^\r\n]+$/),
+  body: z.string().trim().min(1).max(100000),
+});
+const templateOptions = z.strictObject({
+  vendor_ids: recipients.optional(), sender_name: z.string().max(250).optional(),
+  company_name: z.string().max(250).optional(), sender_email: z.email().optional(),
+});
+
+export const sendRFPToVendors = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { vendorIds, subject, body, rfpId } = req.body;
-    console.log(req.body);
-
-    // Validate required fields
-    if (!vendorIds || !Array.isArray(vendorIds) || vendorIds.length === 0) {
-      res.status(400).json({
-        error: "vendorIds is required and must be a non-empty array",
-      });
+    const custom = !req.params.id ? sendOptions.parse(req.body) : undefined;
+    const template = req.params.id ? templateOptions.parse(req.body || {}) : undefined;
+    const rfpId = custom?.rfpId || (req.params.id && id.parse(req.params.id));
+    const rfp = rfpId ? await RFPModel.findById(rfpId) : undefined;
+    if (rfp === null) {
+      res.status(404).json({ error: "RFP not found" });
+      return;
+    }
+    if (rfp && !["draft", "sent"].includes(rfp.status)) {
+      res.status(409).json({ error: "Only draft and sent RFPs can invite vendors." });
+      return;
+    }
+    const ids = custom?.vendorIds || template?.vendor_ids;
+    const vendors = ids
+      ? await VendorModel.find({ _id: { $in: ids } })
+      : await RFPModel.getVendors(rfpId!);
+    if (new Set(vendors.map(v => v.email.toLowerCase())).size !== vendors.length || !vendors.length || vendors.length > 100 || (ids && vendors.length !== ids.length) ||
+        vendors.some(v => v.status !== "active" || !z.email().safeParse(v.email).success || /[\r\n]/.test(v.name))) {
+      res.status(400).json({ error: "Select 1–100 distinct active vendors with valid email addresses." });
+      return;
+    }
+    const preview = custom?.preview;
+    if (preview && (preview.length !== vendors.length || vendors.some(v =>
+        !preview.some(p => p.id === v.id && p.name === v.name && p.email === v.email)))) {
+      res.status(409).json({error: "Recipients changed. Refresh and preview again."});
+      return;
+    }
+    if (!emailService?.isEmailConfigured()) {
+      res.status(503).json({ error: "Configure SMTP and EMAIL_FROM before sending." });
       return;
     }
 
-    if (!subject || typeof subject !== "string") {
-      res.status(400).json({
-        error: "subject is required and must be a string",
-      });
-      return;
+    const actor = res.locals.user.username;
+    const logs: EmailLog[] = [];
+    for (let i = 0; i < vendors.length; i += 4) {
+      const batch = await Promise.all(vendors.slice(i, i + 4).map(vendor =>
+        emailService.sendRFPEmail({
+          actor, rfp, vendor, customSubject: custom?.subject, customBody: custom?.body,
+          senderName: template?.sender_name, senderEmail: template?.sender_email,
+          companyName: template?.company_name,
+        })
+      ));
+      logs.push(...batch);
     }
-
-    if (!body || typeof body !== "string") {
-      res.status(400).json({
-        error: "body is required and must be a string",
-      });
-      return;
+    const sent = logs.filter(log => log.status === "sent").map(log => String(log.vendor_id));
+    if (rfp && sent.length) {
+      await recordInvitations(rfp.id, sent, actor);
     }
-
-    // Check if email service is configured
-    if (!emailService || !emailService.isEmailConfigured()) {
-      res.status(503).json({
-        error:
-          "Email service is not configured. Please set email configuration in environment variables.",
-      });
-      return;
-    }
-
-    // Validate RFP exists if rfpId is provided
-    let rfp = null;
-    if (rfpId) {
-      rfp = await RFPModel.findById(rfpId);
-      if (!rfp) {
-        res.status(404).json({
-          error: "RFP not found",
-        });
-        return;
-      }
-    }
-
-    // Get all vendors
-    const vendors: Vendor[] = [];
-    for (const vendorId of vendorIds) {
-      const vendor = await VendorModel.findById(vendorId);
-      if (!vendor) {
-        res.status(400).json({
-          error: `Vendor with id ${vendorId} not found`,
-        });
-        return;
-      }
-      vendors.push(vendor);
-    }
-    console.log("vendors-->", vendors);
-
-    // Send emails to all vendors
-    const emailLogs: EmailLog[] = [];
-    await Promise.allSettled(
-      vendors.map(async (vendor) => {
-        try {
-          // Use email service to send email
-          let emailResult;
-          if (rfp) {
-            // If RFP is provided, use the RFP email sending method
-            // Pass custom subject/body if provided (user may have customized the template)
-            emailResult = await emailService.sendRFPEmail({
-              rfp,
-              vendor,
-              customSubject: subject,
-              customBody: body,
-            });
-          } else {
-            // Otherwise, send a simple email
-            // Access private transporter through type assertion (needed for direct email sending)
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const emailConfig = emailService as any;
-            if (!emailConfig.transporter) {
-              throw new Error("Email transporter not initialized");
-            }
-
-            const info = await emailConfig.transporter.sendMail({
-              to: vendor.email,
-              subject,
-              text: body,
-              html: body.replace(/\n/g, "<br>"),
-            });
-
-            // Create email log
-            const emailLog = await EmailLogModel.create({
-              rfp_id: rfpId || undefined,
-              vendor_id: vendor.id,
-              recipient_email: vendor.email,
-              recipient_name: vendor.name,
-              subject,
-              body,
-              email_type: rfpId ? "rfp_invitation" : "other",
-              status: "sent",
-              message_id: info.messageId,
-            });
-
-            emailLogs.push(emailLog);
-            return { success: true, emailLogId: emailLog.id };
-          }
-
-          // If using RFP email method, get the email log (whether success or failure)
-          // The email service already creates the log, so we just need to fetch it
-          if (emailResult.emailLogId) {
-            const emailLog = await EmailLogModel.findById(emailResult.emailLogId);
-            if (emailLog) {
-              emailLogs.push(emailLog);
-            }
-          }
-
-          return emailResult;
-        } catch (error) {
-          const errorMessage =
-            error instanceof Error ? error.message : "Unknown error";
-
-          // Log failed email
-          try {
-            const emailLog = await EmailLogModel.create({
-              rfp_id: rfpId || undefined,
-              vendor_id: vendor.id,
-              recipient_email: vendor.email,
-              recipient_name: vendor.name,
-              subject,
-              body,
-              email_type: rfpId ? "rfp_invitation" : "other",
-              status: "failed",
-              error_message: errorMessage,
-            });
-            emailLogs.push(emailLog);
-          } catch (logError) {
-            console.error("Failed to log email error:", logError);
-          }
-
-          throw error;
-        }
-      })
-    );
-
-    // Transform email logs to match frontend format
-    const vendorEmailLogs = emailLogs.map((log) => ({
-      id: log.id,
-      vendor_id: log.vendor_id?.toString() || "",
-      vendor_name: log.recipient_name || "",
-      vendor_email: log.recipient_email || "",
-      subject: log.subject,
-      status: log.status === "sent" ? "sent" : ("failed" as const),
-      timestamp: log.sent_at.toISOString(),
-      message: log.error_message || undefined,
-    }));
-
-    res.status(200).json({
-      message: `RFP sent to ${vendorEmailLogs.filter((log) => log.status === "sent").length} vendor(s)`,
+    const failed = logs.filter(log => log.status === "failed");
+    res.json({
+      message: `SMTP accepted ${sent.length} of ${logs.length} messages.`,
       data: {
-        logs: vendorEmailLogs,
+        logs: logs.map(publicLog), total: logs.length, sent: sent.length,
+        failed: failed.length, pending: logs.length - sent.length - failed.length,
+        sent_vendor_ids: sent, failed_vendors: failed.map(log => ({
+          vendor_id: String(log.vendor_id), vendor_name: log.recipient_name, error: log.error_message,
+        })),
       },
     });
   } catch (error) {
-    console.error("Error sending RFP to vendors:", error);
-    res.status(500).json({
-      error: error instanceof Error ? error.message : "Failed to send RFP",
-    });
+    if (error instanceof z.ZodError) {
+      res.status(400).json({ error: "Check recipients, RFP, subject and message." });
+      return;
+    }
+    res.status(503).json({ error: "Delivery incomplete. Review logs before retrying the identical request." });
   }
 };
+
+export async function recordInvitations(rfpId: string, ids: string[], actor: string) {
+  await RFPModel.associateVendors(rfpId, ids, actor);
+  await RFPModel.updateOne({ _id: rfpId, status: "draft" }, { status: "sent" });
+}

@@ -1,234 +1,137 @@
-import { useMemo, useState } from 'react';
+import { Session } from '../session';
+import { useContext, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { api, ApiError } from '../services/api';
 import type { Vendor, VendorEmailLog } from '../types/vendor';
 import type { RFP } from '../types/rfp';
+import { formatApiError } from '../utils/errors';
 
 interface RFPSendProps {
+  rfp: RFP;
   vendors: Vendor[];
-  rfps: RFP[];
-  selectedVendorIds: string[];
-  selectedRfpId: string;
-  onVendorSelectionChange: (ids: string[]) => void;
-  onRfpSelectionChange: (id: string) => void;
-  emailSubject: string;
-  emailBody: string;
-  onEmailSubjectChange: (value: string) => void;
-  onEmailBodyChange: (value: string) => void;
-  onSend: () => Promise<void>;
-  sending: boolean;
-  emailLogs: VendorEmailLog[];
+  onChange: () => void;
+  onResults: (logs: VendorEmailLog[]) => void;
 }
 
-export function RFPSend({
-  vendors,
-  rfps,
-  selectedVendorIds,
-  selectedRfpId,
-  onVendorSelectionChange,
-  onRfpSelectionChange,
-  emailSubject,
-  emailBody,
-  onEmailSubjectChange,
-  onEmailBodyChange,
-  onSend,
-  sending,
-  emailLogs,
-}: RFPSendProps) {
-  const [searchTerm, setSearchTerm] = useState('');
+export function RFPSend({ rfp, vendors, onChange, onResults }: RFPSendProps) {
+  const {localMailpit} = useContext(Session);
+  const [search, setSearch] = useState('');
+  const [ids, setIds] = useState<string[]>([]);
+  const [subject, setSubject] = useState(`Invitation to submit a proposal · ${rfp.rfp_number}`);
+  const [body, setBody] = useState(`Hello {vendor_name},
 
-  const filteredVendors = useMemo(() => {
-    if (!searchTerm) {
-      return vendors;
+Please submit a proposal for ${rfp.rfp_number} · ${rfp.title}.
+
+${rfp.description ?? ''}${rfp.due_date ? '\n\nProposal deadline: ' + rfp.due_date.slice(0, 10) : ''}
+
+Kind regards,
+Procurement Team`);
+  const [preview, setPreview] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [message, setMessage] = useState('');
+  const [unknown, setUnknown] = useState(false);
+  const selected = vendors.filter(v => ids.includes(v.id));
+  const filtered = vendors.filter(v => [v.name, v.company_name, v.email].join(' ').toLowerCase().includes(search.trim().toLowerCase()));
+  const personalize = (value: string, vendor: Vendor) => value.trim().replace(/\{vendor_name\}/g, () => vendor.name);
+  const valid = ids.length > 0 && ids.length <= 100 && !!subject.trim() && !!body.trim()
+    && selected.every(v => personalize(subject, v).length <= 250 && personalize(body, v).length <= 100000);
+
+  async function send() {
+    if (!valid || !preview || sending || unknown) return;
+    setSending(true);
+    setMessage('');
+    try {
+      const { data: { logs } } = await api.sendRFPToVendors({
+        preview: selected.map(({id,name,email}) => ({id,name,email})),
+        rfpId: rfp.id, vendorIds: ids, subject: subject.trim(), body: body.trim(),
+      });
+      onResults(logs);
+      const sent = logs.filter(log => log.status === 'sent' || log.status === 'delivered');
+      const failed = logs.filter(log => log.status === 'failed');
+      const unconfirmed = ids.length - sent.length - failed.length;
+      setMessage(`${sent.length} sent · ${failed.length} failed · ${unconfirmed} unconfirmed. ` +
+        (unconfirmed ? 'Check activity before retrying. ' : '') +
+        (failed.length ? 'Only failed recipients remain selected. Identical invitations reuse the previous result.' : ''));
+      setIds(failed.map(log => log.vendor_id));
+      setPreview(false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setUnknown(true);
+        setMessage('Recipients changed. Reload the page to prepare a fresh preview. No invitations were sent.');
+        return;
+      }
+      setUnknown(true);
+      setMessage(formatApiError(err, 'Unable to confirm the result.') + ' Check activity before preparing another invitation.');
+    } finally {
+      setSending(false);
     }
-    return vendors.filter((vendor) => {
-      const target = `${vendor.name} ${vendor.company_name} ${vendor.email}`.toLowerCase();
-      return target.includes(searchTerm.toLowerCase());
-    });
-  }, [vendors, searchTerm]);
-
-  const toggleVendor = (vendorId: string) => {
-    if (selectedVendorIds.includes(vendorId)) {
-      onVendorSelectionChange(selectedVendorIds.filter((id) => id !== vendorId));
-    } else {
-      onVendorSelectionChange([...selectedVendorIds, vendorId]);
-    }
-  };
-
-  const handleSelectAll = () => {
-    const filteredIds = filteredVendors.map((vendor) => vendor.id);
-    const next = new Set([...selectedVendorIds, ...filteredIds]);
-    onVendorSelectionChange([...next]);
-  };
-
-  const handleClearSelection = () => {
-    onVendorSelectionChange([]);
-  };
-
-  const handleSend = async () => {
-    await onSend();
-  };
+  }
 
   return (
-    <div className="vendor-panel">
-      <div className="vendor-panel-header">
-        <div>
-          <h2>Send RFPs</h2>
-          <p className="subtitle">
-            Pick vendors, preview the outbound email, and send invitations with one click.
-          </p>
-        </div>
+    <section className="rfp-send-section">
+      <div className="selection-header">
+        <h2>{rfp.rfp_number} · {rfp.title}</h2>
+        <button type="button" disabled={sending} className="btn btn-secondary" onClick={onChange}>Change RFP</button>
       </div>
-
-      <div className="rfp-send-section">
-        <div className="form-group">
-          <label htmlFor="rfpSelect">Select RFP (Optional)</label>
-          <select
-            id="rfpSelect"
-            value={selectedRfpId}
-            onChange={(e) => onRfpSelectionChange(e.target.value)}
-            className="form-control"
-          >
-            <option value="">-- No RFP selected --</option>
-            {rfps.map((rfp) => (
-              <option key={rfp.id} value={rfp.id}>
-                {rfp.rfp_number} - {rfp.title} ({rfp.status})
-              </option>
-            ))}
-          </select>
-          <p className="form-hint">
-            Selecting an RFP will auto-fill the email subject and body with RFP details.
-          </p>
-        </div>
-
-        <div className="vendor-search">
-          <input
-            type="text"
-            placeholder="Search vendors to invite..."
-            value={searchTerm}
-            onChange={(event) => setSearchTerm(event.target.value)}
-          />
-        </div>
-
-        <div className="rfp-send-selection">
-          <div className="selection-header">
-            <span>
-              Selected {selectedVendorIds.length} / {vendors.length} vendors
-            </span>
-            <div className="selection-actions">
-              <button type="button" className="btn btn-secondary" onClick={handleSelectAll}>
-                Select Filtered
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={handleClearSelection}
-              >
-                Clear
-              </button>
+      {localMailpit && <p className="overview-alert">Local demo · Invitations go only to Mailpit. Use synthetic vendor details.</p>}
+      {message && <p role="status" className="overview-alert">{message}</p>}
+      {preview ? (
+        <>
+          <h3>Review {selected.length} individual {selected.length === 1 ? 'invitation' : 'invitations'}</h3>
+          {selected.map(vendor => (
+            <article className="email-preview-card" key={vendor.id}>
+              <strong>To {vendor.name} · {vendor.email}</strong>
+              <span>{personalize(subject, vendor)}</span>
+              <div className="email-preview-body">{personalize(body, vendor)}</div>
+            </article>
+          ))}
+          <div className="form-actions">
+            <button className="btn btn-secondary" disabled={sending} onClick={() => setPreview(false)}>Edit invitations</button>
+            <button className="btn btn-primary" disabled={sending || unknown} onClick={send}>
+              {sending ? 'Sending…' : `Send to ${selected.length} ${selected.length === 1 ? 'vendor' : 'vendors'}`}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="form-group">
+            <label htmlFor="contacts">Search active vendors</label>
+            <input id="contacts" type="search" value={search} onChange={event => setSearch(event.target.value)} />
+          </div>
+          <div className="rfp-send-selection">
+            <div className="selection-header">
+              <strong>{ids.length} selected</strong>
+              <div className="selection-actions">
+                <button className="btn btn-secondary" onClick={() => setIds([...new Set([...ids, ...filtered.map(v => v.id)])])}>
+                  Select visible
+                </button>
+                <button className="btn btn-secondary" onClick={() => setIds([])}>Clear</button>
+              </div>
+            </div>
+            <div className="vendor-pill-list">
+              {!filtered.length && <p>No matching active vendors. <Link to="/vendors">Manage vendors</Link></p>}
+              {filtered.map(v => (
+                <label key={v.id} className={`vendor-pill ${ids.includes(v.id) ? 'vendor-pill-selected' : ''}`}>
+                  <span><input type="checkbox" checked={ids.includes(v.id)} onChange={e =>
+                    setIds(e.target.checked ? [...ids, v.id] : ids.filter(id => id !== v.id))} /> {v.name} · {v.company_name}</span>
+                  <small>{v.email}</small>
+                </label>
+              ))}
             </div>
           </div>
-
-          <div className="vendor-pill-list">
-            {filteredVendors.map((vendor) => {
-              const isSelected = selectedVendorIds.includes(vendor.id);
-              return (
-                <button
-                  type="button"
-                  key={vendor.id}
-                  className={`vendor-pill ${isSelected ? 'vendor-pill-selected' : ''}`}
-                  onClick={() => toggleVendor(vendor.id)}
-                >
-                  <span>{vendor.name}</span>
-                  <small>{vendor.company_name}</small>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="rfp-email-composer">
           <div className="form-group">
-            <label htmlFor="emailSubject">Email Subject</label>
-            <input
-              id="emailSubject"
-              value={emailSubject}
-              onChange={(event) => onEmailSubjectChange(event.target.value)}
-              placeholder="Invitation to submit proposal for RFP #2024-01"
-            />
+            <label htmlFor="emailSubject">Subject</label>
+            <input id="emailSubject" value={subject} maxLength={250} onChange={e => setSubject(e.target.value)} />
           </div>
           <div className="form-group">
-            <label htmlFor="emailBody">Email Body</label>
-            <textarea
-              id="emailBody"
-              value={emailBody}
-              onChange={(event) => onEmailBodyChange(event.target.value)}
-              rows={6}
-            />
-            <p className="form-hint">
-              Tip: Personalization tokens such as {'{vendor_name}'} are resolved by the backend.
-            </p>
+            <label htmlFor="emailBody">Message</label>
+            <textarea id="emailBody" value={body} maxLength={100000} rows={10} onChange={e => setBody(e.target.value)} />
+            <p className="form-hint">Use {'{vendor_name}'} for the recipient’s name. Review each message before sending.</p>
           </div>
-        </div>
-
-        <div className="email-preview-card">
-          <h3>Email Preview</h3>
-          <p>
-            <strong>Subject:</strong> {emailSubject || 'No subject'}
-          </p>
-          <div className="email-preview-body">
-            {emailBody ? (
-              emailBody.split('\n').map((line, index) => <p key={index}>{line}</p>)
-            ) : (
-              <p className="text-muted">Draft your email to see a preview.</p>
-            )}
-          </div>
-          <button
-            type="button"
-            className="btn btn-primary btn-large"
-            onClick={handleSend}
-            disabled={sending || selectedVendorIds.length === 0}
-          >
-            {sending ? 'Sending...' : 'Send RFP Invitations'}
-          </button>
-        </div>
-      </div>
-
-      <div className="email-log-section">
-        <div className="email-log-header">
-          <h3>Recent Email Activity</h3>
-          <span className="text-muted">
-            Tracking delivery status across all vendor invitations.
-          </span>
-        </div>
-        {emailLogs.length === 0 ? (
-          <div className="empty-state">
-            <p>No email activity to show yet.</p>
-            <p className="text-muted">Send an RFP invitation to see live delivery logs.</p>
-          </div>
-        ) : (
-          <ul className="email-log-list">
-            {emailLogs.map((log) => (
-              <li key={log.id} className={`email-log-item email-log-${log.status}`}>
-                <div>
-                  <strong>{log.vendor_name}</strong>
-                  <p className="text-muted">{log.vendor_email}</p>
-                  <p>{log.subject}</p>
-                </div>
-                <div className="email-log-meta">
-                  <span className="email-log-status">{log.status}</span>
-                  <small>
-                    {new Date(log.timestamp).toLocaleString('en-US', {
-                      dateStyle: 'medium',
-                      timeStyle: 'short',
-                    })}
-                  </small>
-                  {log.message && <small className="text-muted">{log.message}</small>}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-    </div>
+          {!valid && <p>Select 1–100 recipients and enter a subject up to 250 characters and a message up to 100,000 characters.</p>}
+          <button className="btn btn-primary" disabled={!valid || unknown} onClick={() => { setMessage(''); setPreview(true); }}>Preview invitations</button>
+        </>
+      )}
+    </section>
   );
 }
-

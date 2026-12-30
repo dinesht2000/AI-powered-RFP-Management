@@ -1,10 +1,9 @@
+import { z } from "zod";
 import { Request, Response } from "express";
 import {
   ProposalModel,
-  CreateProposalInput,
-  UpdateProposalInput,
 } from "../models/Proposal";
-import { RFPModel } from "../models/RFP";
+import { RFPModel, RFPVendorModel } from "../models/RFP";
 import { VendorModel } from "../models/Vendor";
 import { EmailLogModel } from "../models/EmailLog";
 import { ProposalParsingService } from "../services/proposalParsingService";
@@ -40,7 +39,6 @@ export const parseProposal = async (
       attachments,
       rfp_id,
       vendor_id,
-      email_log_id,
     } = req.body;
 
     // Validate required fields
@@ -83,6 +81,10 @@ export const parseProposal = async (
       return;
     }
 
+    if (await ProposalModel.exists({rfp_id, vendor_id})) {
+      res.status(409).json({error: "This vendor already has a proposal for the RFP."});
+      return;
+    }
     if (!proposalParsingService) {
       res.status(503).json({
         error:
@@ -97,7 +99,6 @@ export const parseProposal = async (
       attachments: attachments || undefined,
       rfpId: rfp_id,
       vendorId: vendor_id,
-      emailLogId: email_log_id,
     });
 
     res.status(200).json({
@@ -149,6 +150,12 @@ export const parseProposalFromEmailLog = async (
       return;
     }
 
+    if (emailLog.status !== "received" || emailLog.rfp_id?.toString() !== rfp_id ||
+        emailLog.vendor_id?.toString() !== vendor_id || emailLog.proposal_id) {
+      res.status(409).json({ error: "Check the inbox match and existing proposal first." });
+      return;
+    }
+
     // Validate RFP exists
     const rfp = await RFPModel.findById(rfp_id);
     if (!rfp) {
@@ -167,30 +174,52 @@ export const parseProposalFromEmailLog = async (
       return;
     }
 
-    if (!proposalParsingService) {
-      res.status(503).json({
-        error:
-          "AI service is not configured. Please set AI_PROVIDER and corresponding API key in environment variables.",
-      });
+    if (vendor.email.toLowerCase() !== emailLog.sender_email?.toLowerCase() ||
+        !["sent", "in_review"].includes(rfp.status) ||
+        !await RFPVendorModel.exists({ rfp_id, vendor_id, status: { $in: ["invited", "accepted"] } })) {
+      res.status(409).json({ error: "Sender must match an invited vendor on an open RFP." });
       return;
     }
 
-    const result = await proposalParsingService.parseProposalFromEmailLog(
-      emailLog,
-      rfp_id,
-      vendor_id
-    );
-
-    // Update email log with proposal ID
-    await EmailLogModel.update(emailLogId, {
-      // Note: EmailLogModel.update doesn't support proposal_id, but we can add it if needed
-    });
+    const existing = await ProposalModel.findByRFPAndVendor(rfp_id, vendor_id);
+    if (existing && existing.source_email_id?.toString() !== emailLog.id) {
+      res.status(409).json({error: "Review the existing proposal before adding another."});
+      return;
+    }
+    const manual = req.body.manual === true;
+    if (!existing && !manual && !proposalParsingService) {
+      res.status(503).json({error: "AI is unavailable. Review the quote manually."});
+      return;
+    }
+    // A retry after a successful insert can repair the inbox link without invoking AI again.
+    let result;
+    if (existing) {
+      result = {proposal:existing};
+    } else if (manual) {
+      result = {proposal: await ProposalModel.create({
+        rfp_id, vendor_id, source_email_id:emailLog.id, proposal_text:emailLog.body,
+        status:"pending", submitted_at:emailLog.received_at,
+      })};
+    } else {
+      result = await proposalParsingService.parseProposalFromEmailLog(emailLog, rfp_id, vendor_id);
+    }
+    const linked = await EmailLogModel.updateOne({
+      _id:emailLogId, rfp_id, vendor_id, proposal_id:null,
+    }, {proposal_id:result.proposal.id});
+    if (!linked.matchedCount) {
+      res.status(409).json({error:"Message changed. Refresh the inbox."});
+      return;
+    }
 
     res.status(200).json({
       message: "Proposal parsed successfully from email log",
       data: result,
     });
   } catch (error) {
+    if ((error as {code?:number}).code === 11000) {
+      res.status(409).json({error:"A proposal was already stored. Refresh the inbox."});
+      return;
+    }
     console.error("Error parsing proposal from email log:", error);
     res.status(500).json({
       error:
@@ -203,19 +232,28 @@ export const parseProposalFromEmailLog = async (
  * Create proposal manually (traditional endpoint)
  * POST /api/proposals
  */
+const objectId = z.string().regex(/^[a-f0-9]{24}$/i);
+const proposalStatus = z.enum(["pending", "submitted", "under_review", "accepted", "rejected"]);
+const proposalFields = z.object({
+  status: proposalStatus.optional(),
+  proposal_document_url: z.string().max(2048).nullish(),
+  proposal_text: z.string().max(1000000).nullish(),
+  submitted_at: z.iso.datetime({offset: true}).transform(s => new Date(s)).optional(),
+  notes: z.string().max(10000).optional(),
+});
+const newProposal = proposalFields.extend({rfp_id: objectId, vendor_id: objectId});
+
 export const createProposal = async (
   req: Request,
   res: Response
 ): Promise<void> => {
   try {
-    const input: CreateProposalInput = req.body;
-
-    if (!input.rfp_id || !input.vendor_id) {
-      res.status(400).json({
-        error: "rfp_id and vendor_id are required",
-      });
+    const parsed = newProposal.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: "Check the RFP, vendor and proposal fields."});
       return;
     }
+    const input = parsed.data;
 
     // Check if RFP exists
     const rfp = await RFPModel.findById(input.rfp_id);
@@ -247,7 +285,10 @@ export const createProposal = async (
       return;
     }
 
-    const proposal = await ProposalModel.create(input);
+    const proposal = await ProposalModel.create({
+      ...input, ...(input.status && input.status !== "pending"
+        ? {reviewed_by:res.locals.user.username,reviewed_at:new Date()} : {}),
+    });
 
     res.status(201).json({
       message: "Proposal created successfully",
@@ -271,24 +312,16 @@ export const getAllProposals = async (
   res: Response
 ): Promise<void> => {
   try {
-    const status = req.query.status as string | undefined;
-    const rfp_id = req.query.rfp_id as string | undefined;
-    const vendor_id = req.query.vendor_id as string | undefined;
-
-    let proposals;
-
-    if (rfp_id) {
-      proposals = await ProposalModel.findByRFPId(rfp_id);
-    } else if (vendor_id) {
-      proposals = await ProposalModel.findByVendorId(vendor_id);
-    } else {
-      proposals = await ProposalModel.find(status as any);
+    const filters = z.object({
+      status: proposalStatus.optional(), rfp_id: objectId.optional(), vendor_id: objectId.optional(),
+    }).safeParse(req.query);
+    if (!filters.success) {
+      res.status(400).json({error: "Invalid proposal filters."});
+      return;
     }
-
-    // Filter by status if provided
-    if (status && !rfp_id && !vendor_id) {
-      proposals = proposals.filter((p) => p.status === status);
-    }
+    const query = ProposalModel.find(filters.data).sort({created_at: -1});
+    if (req.query.summary === "true") query.select("rfp_id vendor_id status");
+    const proposals = await query;
 
     res.status(200).json({
       message: "Proposals retrieved successfully",
@@ -353,18 +386,31 @@ export const updateProposal = async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
-    const input: UpdateProposalInput = req.body;
-
-    // Check if proposal exists
-    const existingProposal = await ProposalModel.findById(id);
-    if (!existingProposal) {
-      res.status(404).json({
-        error: "Proposal not found",
-      });
+    const fields = proposalFields.extend({
+      expectedUpdatedAt: z.iso.datetime().optional(),
+    }).safeParse(req.body);
+    if (!fields.success || !Object.keys(fields.data).length || !objectId.safeParse(id).success) {
+      res.status(400).json({error: "Invalid proposal update."});
       return;
     }
-
-    const updatedProposal = await ProposalModel.update(id, input);
+    const {expectedUpdatedAt, ...updates} = fields.data;
+    const review = fields.data.status && fields.data.status !== "pending"
+      ? {reviewed_at: new Date(), reviewed_by: res.locals.user.username}
+      : updates.proposal_text !== undefined || updates.status === "pending"
+        ? {status:"pending",reviewed_at:null,reviewed_by:null} : {};
+    const updatedProposal = await ProposalModel.findOneAndUpdate({
+      _id:id, ...(expectedUpdatedAt ? {updated_at: new Date(expectedUpdatedAt)} : {}),
+    }, {
+      $set: {...updates, ...review},
+    }, {new: true, runValidators: true});
+    if (!updatedProposal && expectedUpdatedAt) {
+      res.status(409).json({error: "Quote changed. Reopen it before confirming."});
+      return;
+    }
+    if (!updatedProposal) {
+      res.status(404).json({error: "Proposal not found"});
+      return;
+    }
 
     res.status(200).json({
       message: "Proposal updated successfully",
@@ -389,6 +435,10 @@ export const deleteProposal = async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
+    if (await EmailLogModel.exists({proposal_id:id})) {
+      res.status(409).json({error:"This proposal is linked to the inbox. Retain it for review."});
+      return;
+    }
     const deleted = await ProposalModel.delete(id);
 
     if (!deleted) {

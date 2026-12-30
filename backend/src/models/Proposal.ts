@@ -3,6 +3,7 @@ import { Schema, model, Model, Document, Types } from 'mongoose';
 export type ProposalStatus = 'pending' | 'submitted' | 'under_review' | 'accepted' | 'rejected';
 
 export interface Proposal extends Document {
+  source_email_id?: Types.ObjectId;
   rfp_id: Types.ObjectId;
   vendor_id: Types.ObjectId;
   status: ProposalStatus;
@@ -16,7 +17,7 @@ export interface Proposal extends Document {
   updated_at: Date;
 }
 
-export interface ProposalWithRelations extends Proposal {
+export interface ProposalWithRelations extends Omit<Proposal, keyof Document> {
   rfp?: {
     id: string;
     title: string;
@@ -32,6 +33,7 @@ export interface ProposalWithRelations extends Proposal {
 }
 
 export interface CreateProposalInput {
+  source_email_id?: string;
   rfp_id: string;
   vendor_id: string;
   status?: ProposalStatus;
@@ -40,19 +42,10 @@ export interface CreateProposalInput {
   submitted_at?: Date;
 }
 
-export interface UpdateProposalInput {
-  status?: ProposalStatus;
-  proposal_document_url?: string;
-  proposal_text?: string;
-  submitted_at?: Date;
-  reviewed_at?: Date;
-  reviewed_by?: string;
-  notes?: string;
-}
-
 // Mongoose Schema
 const proposalSchema = new Schema<Proposal>(
   {
+    source_email_id: { type: Schema.Types.ObjectId, ref: 'EmailLog', unique:true, sparse:true },
     rfp_id: { type: Schema.Types.ObjectId, ref: 'RFP', required: true, index: true },
     vendor_id: { type: Schema.Types.ObjectId, ref: 'Vendor', required: true, index: true },
     status: {
@@ -73,14 +66,9 @@ const proposalSchema = new Schema<Proposal>(
   {
     timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },
     toJSON: {
-      transform: function (doc, ret) {
-        ret.id = ret._id.toString();
-        if (ret.rfp_id) ret.rfp_id = ret.rfp_id.toString();
-        if (ret.vendor_id) ret.vendor_id = ret.vendor_id.toString();
-        delete ret._id;
-        delete ret.__v;
-        return ret;
-      },
+      versionKey: false,
+      flattenObjectIds: true,
+      transform: (_doc, { _id, ...fields }) => ({ ...fields, id: _id.toString() }),
     },
   }
 );
@@ -95,7 +83,6 @@ interface ProposalModelInterface extends Model<Proposal> {
   findByVendorId(vendorId: string): Promise<Proposal[]>;
   findByRFPAndVendor(rfpId: string, vendorId: string): Promise<Proposal | null>;
   findByStatus(status: ProposalStatus): Promise<Proposal[]>;
-  update(id: string, input: UpdateProposalInput): Promise<Proposal | null>;
   delete(id: string): Promise<boolean>;
 }
 
@@ -103,33 +90,33 @@ interface ProposalModelInterface extends Model<Proposal> {
 proposalSchema.statics.findByIdWithRelations = async function (
   id: string
 ): Promise<ProposalWithRelations | null> {
-  const proposal = await this.findById(id)
-    .populate('rfp_id', 'id title rfp_number status')
-    .populate('vendor_id', 'id name company_name email');
+  const proposal = await (this as Model<Proposal>).findById(id)
+    .populate<{rfp_id: NonNullable<ProposalWithRelations['rfp']> & {_id: Types.ObjectId}}>('rfp_id', 'id title rfp_number status')
+    .populate<{vendor_id: NonNullable<ProposalWithRelations['vendor']> & {_id: Types.ObjectId}}>('vendor_id', 'id name company_name email');
 
   if (!proposal) {
     return null;
   }
 
   return {
-    ...proposal.toObject(),
+    ...proposal.toObject<Proposal>({depopulate: true}),
     rfp: proposal.rfp_id
       ? {
-          id: (proposal.rfp_id as any)._id.toString(),
-          title: (proposal.rfp_id as any).title,
-          rfp_number: (proposal.rfp_id as any).rfp_number,
-          status: (proposal.rfp_id as any).status,
+          id: proposal.rfp_id._id.toString(),
+          title: proposal.rfp_id.title,
+          rfp_number: proposal.rfp_id.rfp_number,
+          status: proposal.rfp_id.status,
         }
       : undefined,
     vendor: proposal.vendor_id
       ? {
-          id: (proposal.vendor_id as any)._id.toString(),
-          name: (proposal.vendor_id as any).name,
-          company_name: (proposal.vendor_id as any).company_name,
-          email: (proposal.vendor_id as any).email,
+          id: proposal.vendor_id._id.toString(),
+          name: proposal.vendor_id.name,
+          company_name: proposal.vendor_id.company_name,
+          email: proposal.vendor_id.email,
         }
       : undefined,
-  } as ProposalWithRelations;
+  };
 };
 
 proposalSchema.statics.findByRFPId = async function (rfpId: string): Promise<Proposal[]> {
@@ -153,25 +140,6 @@ proposalSchema.statics.findByRFPAndVendor = async function (
 proposalSchema.statics.findByStatus = async function (status: ProposalStatus): Promise<Proposal[]> {
   const Model = this as Model<Proposal>;
   return Model.find({ status }).sort({ created_at: -1 }).exec();
-};
-
-proposalSchema.statics.update = async function (id: string, input: UpdateProposalInput): Promise<Proposal | null> {
-  const Model = this as Model<Proposal>;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const updateData: any = {};
-  Object.entries(input).forEach(([key, value]) => {
-    if (value !== undefined) {
-      // Convert camelCase to snake_case for database columns
-      const dbKey = key.replace(/([A-Z])/g, '_$1').toLowerCase();
-      updateData[dbKey] = value;
-    }
-  });
-
-  if (Object.keys(updateData).length === 0) {
-    return Model.findById(id).exec();
-  }
-
-  return Model.findByIdAndUpdate(id, updateData, { new: true, runValidators: true }).exec();
 };
 
 proposalSchema.statics.delete = async function (id: string): Promise<boolean> {

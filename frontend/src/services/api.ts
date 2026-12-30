@@ -1,3 +1,4 @@
+import type { Account } from '../session';
 import type {
   CreateRFPInput,
   UpdateRFPInput,
@@ -26,6 +27,8 @@ import type {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
+let authorization = '';
+
 class ApiError extends Error {
   constructor(
     message: string,
@@ -37,7 +40,7 @@ class ApiError extends Error {
   }
 }
 
-async function fetchApi<T>(
+export async function fetchApi<T>(
   endpoint: string,
   options?: RequestInit
 ): Promise<T> {
@@ -45,7 +48,10 @@ async function fetchApi<T>(
   
   const config: RequestInit = {
     ...options,
+    credentials: 'omit',
+    redirect: 'error',
     headers: {
+      Authorization: authorization,
       'Content-Type': 'application/json',
       ...options?.headers,
     },
@@ -65,7 +71,7 @@ async function fetchApi<T>(
 
     // Check if response has content before trying to parse JSON
     const contentType = response.headers.get('content-type');
-    let data: any;
+    let data: unknown;
 
     if (contentType && contentType.includes('application/json')) {
       try {
@@ -87,13 +93,14 @@ async function fetchApi<T>(
 
     if (!response.ok) {
       throw new ApiError(
-        data.error || 'An error occurred',
+        data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+          ? data.error : 'An error occurred',
         response.status,
         data
       );
     }
 
-    return data;
+    return data as T;
   } catch (error) {
     clearTimeout(timeoutId);
 
@@ -125,6 +132,20 @@ async function fetchApi<T>(
 }
 
 export const api = {
+  async signIn(username: string, token: string) {
+    const url = new URL(API_BASE_URL, window.location.href);
+    if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+      throw new Error('Sign-in requires HTTPS outside localhost.');
+    }
+    const credential = 'Basic ' + btoa(username + ':' + token);
+    const { data } = await fetchApi<{ data: Account }>('/session', { headers: { Authorization: credential } });
+    if (!data?.username || !['admin', 'buyer', 'viewer'].includes(data.role)) {
+      throw new Error('Invalid session response. Check the API server.');
+    }
+    authorization = credential;
+    return data;
+  },
+
   /**
    * Generate RFP from natural language
    */
@@ -239,6 +260,10 @@ export const api = {
   /**
    * Proposals & comparison
    */
+  async getAllProposals() {
+    return fetchApi<GetProposalsResponse>('/proposals?summary=true');
+  },
+
   async getProposalsByRfp(rfpId: string): Promise<GetProposalsResponse> {
     return fetchApi<GetProposalsResponse>(`/rfps/${rfpId}/proposals`);
   },

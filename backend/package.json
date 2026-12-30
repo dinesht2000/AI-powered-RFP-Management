@@ -2,11 +2,12 @@
   "name": "dinesh-backend",
   "version": "1.0.0",
   "description": "Backend server for dinesh project",
-  "main": "dist/server.js",
+  "main": "dist/src/server.js",
   "scripts": {
     "dev": "tsx watch src/server.ts",
+    "access-token": "node scripts/access-token.mjs",
     "build": "tsc",
-    "start": "node dist/server.js",
+    "start": "node dist/src/server.js",
     "lint": "eslint src --ext .ts",
     "lint:fix": "eslint src --ext .ts --fix",
     "type-check": "tsc --noEmit",
@@ -16,7 +17,8 @@
     "test": "jest",
     "test:watch": "jest --watch",
     "test:coverage": "jest --coverage",
-    "test:changed": "jest --coverage --changedSince=origin/main --coverageReporters=text"
+    "test:changed": "jest --coverage --changedSince=origin/main --coverageReporters=text",
+    "test:integration": "jest --runInBand --testMatch \"**/__tests__/*.integration.ts\""
   },
   "keywords": [],
   "author": "",
@@ -49,6 +51,7 @@
     "@typescript-eslint/parser": "^6.17.0",
     "eslint": "^8.56.0",
     "jest": "^29.7.0",
+    "mongodb-memory-server-core": "^10.4.3",
     "ts-jest": "^29.1.1",
     "tsx": "^4.7.0",
     "typescript": "^5.3.3"

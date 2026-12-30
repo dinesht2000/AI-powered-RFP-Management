@@ -35,6 +35,8 @@ export interface EmailLog extends Document {
   raw_email_data?: string | null;
   attachments_json?: EmailAttachment[] | null;
   message_id?: string | null;
+  dedupe_key?: string;
+  actor?: string;
   created_at: Date;
 }
 
@@ -111,6 +113,8 @@ const emailLogSchema = new Schema<EmailLog>(
     error_message: { type: String, default: null },
     raw_email_data: { type: String, default: null },
     attachments_json: { type: Schema.Types.Mixed, default: null },
+    dedupe_key: { type: String, unique: true, sparse: true },
+    actor: String,
     message_id: { type: String, default: null, index: true },
     created_at: { type: Date, default: Date.now },
   },

@@ -1,5 +1,5 @@
 import { ReactNode } from 'react';
-import { Sidebar } from './Sidebar';
+import { Header } from './Header';
 
 interface MainLayoutProps {
   children: ReactNode;
@@ -8,7 +8,7 @@ interface MainLayoutProps {
 export function MainLayout({ children }: MainLayoutProps) {
   return (
     <div className="app-layout">
-      <Sidebar />
+      <Header />
       <main className="main-content">
         {children}
       </main>

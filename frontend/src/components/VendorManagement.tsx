@@ -1,3 +1,4 @@
+import { useCanEdit } from '../session';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../services/api';
 import type {
@@ -23,6 +24,7 @@ const sanitizeOptional = (value?: string) => {
 };
 
 export function VendorManagement() {
+  const canEdit = useCanEdit();
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -189,7 +191,7 @@ export function VendorManagement() {
         </div>
       )}
 
-      <div className="vendor-management-grid">
+      <div className={canEdit ? "vendor-management-grid" : undefined}>
         <div className="vendor-column">
           <VendorList
             vendors={filteredVendors}
@@ -201,7 +203,7 @@ export function VendorManagement() {
           />
         </div>
 
-        <div className="vendor-column">
+        {canEdit && <div className="vendor-column">
           <VendorForm
             mode={formMode}
             initialValues={editingVendor}
@@ -212,7 +214,7 @@ export function VendorManagement() {
             }}
             submitting={formSubmitting}
           />
-        </div>
+        </div>}
       </div>
     </div>
   );
