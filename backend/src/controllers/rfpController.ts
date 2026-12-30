@@ -1,19 +1,18 @@
+import { Decision } from "../models/Decision";
 import { Request, Response } from "express";
+import { z } from "zod";
 import {
   RFPModel,
-  CreateRFPInput,
-  UpdateRFPInput,
   RFPStatus,
 } from "../models/RFP";
 import { VendorModel } from "../models/Vendor";
 import { RFPGenerationService } from "../services/rfpGenerationService";
 import { AIService } from "../services/aiService";
-import { EmailService } from "../services/emailService";
 import { ComparisonService } from "../services/comparisonService";
 import { RecommendationService } from "../services/recommendationService";
 
 // Initialize AI service (will throw error if API keys are not configured)
-let aiService: AIService;
+let aiService: AIService | undefined;
 let rfpGenerationService: RFPGenerationService;
 
 try {
@@ -25,24 +24,6 @@ try {
     error instanceof Error ? error.message : "Unknown error"
   );
   console.warn("RFP generation from natural language will not be available");
-}
-
-// Initialize Email service
-let emailService: EmailService;
-
-try {
-  emailService = EmailService.fromEnvironment();
-  if (!emailService.isEmailConfigured()) {
-    console.warn(
-      "Email service is not configured. Email sending will be disabled."
-    );
-  }
-} catch (error) {
-  console.warn(
-    "Email service not initialized:",
-    error instanceof Error ? error.message : "Unknown error"
-  );
-  console.warn("Email sending will not be available");
 }
 
 // Initialize Comparison and Recommendation services
@@ -74,8 +55,7 @@ export const createRFPFromNaturalLanguage = async (
   res: Response
 ): Promise<void> => {
   try {
-    const { naturalLanguageInput, createdBy } = req.body;
-    console.log("naturalLanguageInput-->", naturalLanguageInput);
+    const { naturalLanguageInput } = req.body;
 
     if (!naturalLanguageInput || typeof naturalLanguageInput !== "string") {
       res.status(400).json({
@@ -101,7 +81,7 @@ export const createRFPFromNaturalLanguage = async (
 
     const result = await rfpGenerationService.generateRFP({
       naturalLanguageInput: naturalLanguageInput.trim(),
-      createdBy: createdBy || (req.headers["x-user-id"] as string) || undefined,
+      createdBy: res.locals.user.username,
     });
 
     res.status(201).json({
@@ -120,16 +100,22 @@ export const createRFPFromNaturalLanguage = async (
  * Create RFP manually (traditional endpoint)
  * POST /api/rfps
  */
+const rfpFields = z.object({
+  title: z.string().trim().min(1).max(250).regex(/^[^\r\n]+$/),
+  rfp_number: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/),
+  description: z.string().max(100000).nullish(),
+  status: z.enum(["draft", "sent", "in_review", "closed", "cancelled"]).optional(),
+  due_date: z.union([z.iso.date(), z.iso.datetime({ offset: true })]).transform(date => new Date(date)).nullish(),
+});
+
 export const createRFP = async (req: Request, res: Response): Promise<void> => {
   try {
-    const input: CreateRFPInput = req.body;
-
-    if (!input.title || !input.rfp_number) {
-      res.status(400).json({
-        error: "title and rfp_number are required",
-      });
+    const parsed = rfpFields.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Check title, rfp_number, description, status and due_date." });
       return;
     }
+    const input = parsed.data;
 
     // Check if RFP number already exists
     const existingRFP = await RFPModel.findByRFPNumber(input.rfp_number);
@@ -142,8 +128,7 @@ export const createRFP = async (req: Request, res: Response): Promise<void> => {
 
     const rfp = await RFPModel.create({
       ...input,
-      created_by:
-        input.created_by || (req.headers["x-user-id"] as string) || undefined,
+      created_by: res.locals.user.username,
     });
 
     res.status(201).json({
@@ -224,7 +209,12 @@ export const getRFPById = async (
 export const updateRFP = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const input: UpdateRFPInput = req.body;
+    const parsed = rfpFields.partial().extend({expectedUpdatedAt:z.iso.datetime().optional()}).safeParse(req.body);
+    if (!parsed.success || !Object.keys(parsed.data).length) {
+      res.status(400).json({ error: "Provide valid RFP fields to update." });
+      return;
+    }
+    const {expectedUpdatedAt, ...input} = parsed.data;
 
     // Check if RFP exists
     const existingRFP = await RFPModel.findById(id);
@@ -246,7 +236,14 @@ export const updateRFP = async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    const updatedRFP = await RFPModel.update(id, input);
+    const updatedRFP = await RFPModel.findOneAndUpdate(
+      {_id:id, ...(expectedUpdatedAt ? {updated_at:new Date(expectedUpdatedAt)} : {})},
+      {$set:input}, {new:true,runValidators:true}
+    );
+    if (!updatedRFP) {
+      res.status(409).json({error:"The RFP changed. Reload it before editing."});
+      return;
+    }
 
     res.status(200).json({
       message: "RFP updated successfully",
@@ -267,6 +264,10 @@ export const updateRFP = async (req: Request, res: Response): Promise<void> => {
 export const deleteRFP = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
+    if (await Decision.exists({rfpId:id})) {
+      res.status(409).json({error: "This RFP has decision history. Close it instead of deleting it."});
+      return;
+    }
     const deleted = await RFPModel.delete(id);
 
     if (!deleted) {
@@ -297,7 +298,7 @@ export const associateVendors = async (
 ): Promise<void> => {
   try {
     const { id } = req.params;
-    const { vendor_ids, invited_by } = req.body;
+    const { vendor_ids } = req.body;
 
     // Check if RFP exists
     const rfp = await RFPModel.findById(id);
@@ -330,7 +331,7 @@ export const associateVendors = async (
     const result = await RFPModel.associateVendors(
       id,
       vendor_ids,
-      invited_by || (req.headers["x-user-id"] as string) || undefined
+      res.locals?.user?.username
     );
 
     res.status(200).json({
@@ -433,125 +434,7 @@ export const removeVendorFromRFP = async (
   }
 };
 
-/**
- * Send RFP to selected vendors via email
- * POST /api/rfps/:id/send
- */
-export const sendRFP = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { id } = req.params;
-    const { vendor_ids, sender_name, sender_email, company_name } = req.body;
-
-    // Check if RFP exists
-    const rfp = await RFPModel.findById(id);
-    if (!rfp) {
-      res.status(404).json({
-        error: "RFP not found",
-      });
-      return;
-    }
-
-    // Check if email service is configured
-    if (!emailService || !emailService.isEmailConfigured()) {
-      res.status(503).json({
-        error:
-          "Email service is not configured. Please set email configuration in environment variables.",
-      });
-      return;
-    }
-
-    // Get vendors to send to
-    let vendorsToSend: any[] = [];
-
-    if (vendor_ids && Array.isArray(vendor_ids) && vendor_ids.length > 0) {
-      // Send to specific vendors
-      for (const vendorId of vendor_ids) {
-        const vendor = await VendorModel.findById(vendorId);
-        if (!vendor) {
-          res.status(400).json({
-            error: `Vendor with id ${vendorId} not found`,
-          });
-          return;
-        }
-        vendorsToSend.push(vendor);
-      }
-    } else {
-      // Send to all associated vendors
-      vendorsToSend = await RFPModel.getVendors(id);
-
-      if (vendorsToSend.length === 0) {
-        res.status(400).json({
-          error:
-            "No vendors associated with this RFP. Please associate vendors first.",
-        });
-        return;
-      }
-    }
-
-    // Send emails to all vendors
-    const results = await Promise.allSettled(
-      vendorsToSend.map((vendor) =>
-        emailService.sendRFPEmail({
-          rfp,
-          vendor,
-          senderName: sender_name,
-          senderEmail: sender_email,
-          companyName: company_name,
-        })
-      )
-    );
-
-    // Process results
-    const sent: string[] = [];
-    const failed: Array<{
-      vendor_id: string;
-      vendor_name: string;
-      error?: string;
-    }> = [];
-
-    results.forEach((result, index) => {
-      const vendor = vendorsToSend[index];
-      if (result.status === "fulfilled" && result.value.success) {
-        sent.push(vendor.id);
-      } else {
-        const error =
-          result.status === "fulfilled"
-            ? result.value.error
-            : result.reason instanceof Error
-            ? result.reason.message
-            : "Unknown error";
-        failed.push({
-          vendor_id: vendor.id,
-          vendor_name: vendor.name,
-          error,
-        });
-      }
-    });
-
-    // Update RFP status to 'sent' if at least one email was sent successfully
-    if (sent.length > 0 && rfp.status === "draft") {
-      await RFPModel.update(id, { status: "sent" });
-    }
-
-    res.status(200).json({
-      message: `RFP sent to ${sent.length} vendor(s)${
-        failed.length > 0 ? `, ${failed.length} failed` : ""
-      }`,
-      data: {
-        total: vendorsToSend.length,
-        sent: sent.length,
-        failed: failed.length,
-        sent_vendor_ids: sent,
-        failed_vendors: failed,
-      },
-    });
-  } catch (error) {
-    console.error("Error sending RFP:", error);
-    res.status(500).json({
-      error: error instanceof Error ? error.message : "Failed to send RFP",
-    });
-  }
-};
+export { sendRFPToVendors as sendRFP } from "./vendorController";
 
 /**
  * Compare proposals for an RFP

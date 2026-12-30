@@ -47,11 +47,11 @@ describe("Vendor Controller", () => {
         },
       ];
 
-      (VendorModel.find as jest.Mock).mockResolvedValue(mockVendors);
+      (VendorModel.findAll as jest.Mock).mockResolvedValue(mockVendors);
 
       await getAllVendors(mockRequest as Request, mockResponse as Response);
 
-      expect(VendorModel.find).toHaveBeenCalledWith(undefined);
+      expect(VendorModel.findAll).toHaveBeenCalledWith(undefined);
       expect(mockStatus).toHaveBeenCalledWith(200);
       expect(mockJson).toHaveBeenCalledWith({
         message: "Vendors retrieved successfully",
@@ -74,17 +74,35 @@ describe("Vendor Controller", () => {
       ];
 
       mockRequest.query = { status: "active" };
-      (VendorModel.find as jest.Mock).mockResolvedValue(mockVendors);
+      (VendorModel.findAll as jest.Mock).mockResolvedValue(mockVendors);
 
       await getAllVendors(mockRequest as Request, mockResponse as Response);
 
-      expect(VendorModel.find).toHaveBeenCalledWith("active");
+      expect(VendorModel.findAll).toHaveBeenCalledWith("active");
       expect(mockStatus).toHaveBeenCalledWith(200);
+    });
+
+    it("returns the filtered count for a case-insensitive company search", async () => {
+      const match = { name: "Jo", email: "jo@example.com", company_name: "Acme" };
+      mockRequest.query = { search: " ACME " };
+      (VendorModel.findAll as jest.Mock).mockResolvedValue([
+        match,
+        { name: "Lou", email: "lou@example.com", company_name: "Elsewhere" },
+      ]);
+
+      await getAllVendors(mockRequest as Request, mockResponse as Response);
+
+      expect(mockStatus).toHaveBeenCalledWith(200);
+      expect(mockJson).toHaveBeenCalledWith({
+        message: "Vendors retrieved successfully",
+        data: [match],
+        count: 1,
+      });
     });
 
     it("should handle errors", async () => {
       const error = new Error("Database error");
-      (VendorModel.find as jest.Mock).mockRejectedValue(error);
+      (VendorModel.findAll as jest.Mock).mockRejectedValue(error);
 
       await getAllVendors(mockRequest as Request, mockResponse as Response);
 

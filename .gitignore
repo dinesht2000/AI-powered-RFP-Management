@@ -27,3 +27,6 @@ dist/
 # OS
 Thumbs.db
 
+
+# Private local sandbox token and MongoDB files
+/sandbox/.data/

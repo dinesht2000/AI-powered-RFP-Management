@@ -1,3 +1,5 @@
+import { decisions } from '../controllers/decisionController';
+import { buyer } from '../middleware/access';
 import { Router } from 'express';
 import {
   createRFPFromNaturalLanguage,
@@ -26,7 +28,7 @@ router.get('/', getAllRFPs);
 
 // Proposal routes (must be before /:id route to avoid conflicts)
 router.get('/:rfpId/proposals', getProposalsByRFP);
-router.get('/:rfpId/proposals/comparison', compareProposals);
+router.get('/:id/proposals/comparison', compareProposals);
 
 // Vendor association routes (must be before /:id route)
 router.post('/:id/vendors', associateVendors);
@@ -37,8 +39,10 @@ router.delete('/:id/vendors/:vendorId', removeVendorFromRFP);
 router.post('/:id/send', sendRFP);
 
 // Proposal comparison and recommendation routes (must be before /:id route)
+router.get('/:id/decisions', decisions);
+router.post('/:id/decisions', buyer, decisions);
 router.get('/:id/compare', compareProposals);
-router.get('/:id/recommendation', getRecommendation);
+router.get('/:id/recommendation', buyer, getRecommendation);
 
 // CRUD operations for specific RFP (must be last to catch remaining /:id routes)
 router.get('/:id', getRFPById);

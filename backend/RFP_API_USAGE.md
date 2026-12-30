@@ -6,42 +6,9 @@ The RFP (Request for Proposal) generation API allows you to convert natural lang
 
 ## Setup
 
-1. **Install dependencies:**
-   ```bash
-   npm install
-   ```
+Follow [deployment, access and delivery instructions](../docs/architecture.md). Configure MongoDB, an individual buyer or admin access token, and the exact frontend origin. Use `AI_PROVIDER` and its corresponding API key for generation. SMTP invitations require `SMTP_HOST`, `SMTP_PORT`, `EMAIL_FROM` and any required SMTP credentials. Polling requires IMAP credentials.
 
-2. **Configure environment variables:**
-   Create a `.env` file in the backend directory with:
-   ```env
-   AI_PROVIDER=openai  # or 'anthropic'
-   OPENAI_API_KEY=your_key_here  # if using OpenAI
-   # OR
-   ANTHROPIC_API_KEY=your_key_here  # if using Anthropic
-   
-   # Email Configuration (choose one option):
-   # Option 1: SMTP
-   SMTP_HOST=smtp.gmail.com
-   SMTP_PORT=587
-   SMTP_SECURE=false
-   SMTP_USER=your-email@gmail.com
-   SMTP_PASS=your-app-password
-   EMAIL_FROM_ADDRESS=noreply@example.com
-   EMAIL_FROM_NAME=RFP Management System
-   
-   # Option 2: SendGrid
-   # EMAIL_PROVIDER=sendgrid
-   # EMAIL_API_KEY=your-sendgrid-api-key
-   
-   # Option 3: Resend
-   # EMAIL_PROVIDER=resend
-   # EMAIL_API_KEY=your-resend-api-key
-   ```
-
-3. **Start the server:**
-   ```bash
-   npm run dev
-   ```
+All API calls require HTTP Basic authentication. Set `RFP_USERNAME` to your username and supply the private access token at the curl password prompt. Use TLS outside local development.
 
 ## API Endpoints
 
@@ -54,8 +21,7 @@ Converts natural language procurement requests into structured RFP documents.
 **Request Body:**
 ```json
 {
-  "naturalLanguageInput": "I need to procure laptops and monitors for our new office. We need 50 laptops with at least 16GB RAM, SSD storage, and 50 27-inch monitors. Budget is around $75,000. We need delivery within 30 days. Payment terms are net 30.",
-  "createdBy": "user@example.com"  // optional
+  "naturalLanguageInput": "I need to procure laptops and monitors for our new office. We need 50 laptops with at least 16GB RAM, SSD storage, and 50 27-inch monitors. Budget is around $75,000. We need delivery within 30 days. Payment terms are net 30."
 }
 ```
 
@@ -91,7 +57,7 @@ Converts natural language procurement requests into structured RFP documents.
 ### Example Request
 
 ```bash
-curl -X POST http://localhost:5000/api/rfps/create \
+curl --user "$RFP_USERNAME" -X POST http://localhost:5500/api/rfps/create \
   -H "Content-Type: application/json" \
   -d '{
     "naturalLanguageInput": "I need to procure laptops and monitors for our new office. We need 50 laptops with at least 16GB RAM, SSD storage, and 50 27-inch monitors. Budget is around $75,000. We need delivery within 30 days."
@@ -134,22 +100,22 @@ Sends RFP invitation emails to vendors. If `vendor_ids` is provided, sends to th
 **Request Body:**
 ```json
 {
-  "vendor_ids": ["vendor-uuid-1", "vendor-uuid-2"],  // optional: specific vendors to send to
-  "sender_name": "John Doe",  // optional
-  "sender_email": "john@example.com",  // optional
-  "company_name": "Acme Corp"  // optional
+  "vendor_ids": ["630000000000000000000001", "630000000000000000000002"],
+  "sender_name": "John Doe",
+  "sender_email": "john@example.com",
+  "company_name": "Acme Corp"
 }
 ```
 
 **Response:**
 ```json
 {
-  "message": "RFP sent to 2 vendor(s)",
+  "message": "SMTP accepted 2 of 2 messages.",
   "data": {
     "total": 2,
     "sent": 2,
     "failed": 0,
-    "sent_vendor_ids": ["vendor-uuid-1", "vendor-uuid-2"],
+    "sent_vendor_ids": ["630000000000000000000001", "630000000000000000000002"],
     "failed_vendors": []
   }
 }
@@ -157,10 +123,10 @@ Sends RFP invitation emails to vendors. If `vendor_ids` is provided, sends to th
 
 **Example Request:**
 ```bash
-curl -X POST http://localhost:5000/api/rfps/{rfp-id}/send \
+curl --user "$RFP_USERNAME" -X POST http://localhost:5500/api/rfps/{rfp-id}/send \
   -H "Content-Type: application/json" \
   -d '{
-    "vendor_ids": ["vendor-uuid-1", "vendor-uuid-2"],
+    "vendor_ids": ["630000000000000000000001", "630000000000000000000002"],
     "sender_name": "John Doe",
     "sender_email": "john@example.com",
     "company_name": "Acme Corp"
@@ -169,23 +135,28 @@ curl -X POST http://localhost:5000/api/rfps/{rfp-id}/send \
 
 **Notes:**
 - If no `vendor_ids` are provided, emails are sent to all vendors associated with the RFP
-- All email sends are logged in the `email_logs` table
+- Email activity is stored in MongoDB. The response also includes `pending` and per-recipient `logs`.
 - If at least one email is sent successfully, the RFP status is updated from 'draft' to 'sent'
 - Failed email attempts are logged with error messages
+
+## Review and conflict handling
+
+- The frontend uses `POST /api/vendors/send-rfp` with `rfpId`, `vendorIds`, `subject`, `body` and a matching `preview` array of objects with `id`, `name` and `email`. A stale preview returns 409 before any delivery.
+- For inbox processing use `POST /api/proposals/parse/email/:emailLogId` with `rfp_id`, `vendor_id` and optionally `manual: true` to copy message text instead of calling AI. Review the pending bid via `PUT /api/proposals/:id` with `status: "submitted"`, verified `proposal_text` and `expectedUpdatedAt` from the loaded bid. RFP updates also accept `expectedUpdatedAt`.
+- Use `GET /api/rfps/:id/proposals/comparison`. Respect `rankingBlockedReason`. An unverified older quote can be reconfirmed from **Source text**. Only compare positive, unambiguous totals with an explicit currency code. For example, use `Total Price: USD 1250.00`.
+- Read and append decisions at `/api/rfps/:id/decisions`. POST a `proposalId`, `reason`, `expectedQuote` matching the reviewed text and a unique UUID in `requestId`. Retry the same submission with the same ID. A conflict requires reviewing the current data.
 
 ## Error Handling
 
 The API returns appropriate HTTP status codes:
+- `401` - Authentication required
+- `403` - Insufficient role or invalid origin
 - `400` - Bad Request (missing or invalid input)
 - `404` - Not Found
 - `409` - Conflict (e.g., duplicate RFP number)
 - `500` - Internal Server Error
 - `503` - Service Unavailable (AI service not configured, or email service not configured)
 
-## Supported AI Providers
+## AI configuration
 
-- **OpenAI**: Uses GPT-4 Turbo (default) or specified model
-- **Anthropic**: Uses Claude 3.5 Sonnet (default) or specified model
-
-Both providers are configured to return structured JSON responses with extracted RFP information.
-
+Set `AI_PROVIDER` to `openai` or `anthropic` and `AI_MODEL` to an enabled, compatible model on that account. Confirm structured output with synthetic data before any pilot. The isolated Mailpit demo uses manual authoring and review.

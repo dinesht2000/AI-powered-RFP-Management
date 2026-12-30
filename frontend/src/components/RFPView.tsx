@@ -1,3 +1,4 @@
+import { useCanEdit } from '../session';
 import { useEffect, useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { api } from '../services/api';
@@ -5,6 +6,7 @@ import type { RFP } from '../types/rfp';
 import { formatApiError } from '../utils/errors';
 
 export function RFPView() {
+  const canEdit = useCanEdit();
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [rfp, setRfp] = useState<RFP | null>(null);
@@ -12,25 +14,19 @@ export function RFPView() {
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
-    if (id) {
-      loadRFP(id);
-    }
-  }, [id]);
-
-  const loadRFP = async (rfpId: string) => {
+    if (!id) return;
+    let active = true;
     setLoading(true);
     setError(null);
-
-    try {
-      const response = await api.getRFPById(rfpId);
-      setRfp(response.data);
-    } catch (err) {
-      setError(formatApiError(err, 'Failed to load RFP'));
-    } finally {
-      setLoading(false);
-    }
-  };
+    api.getRFPById(id).then(({data}) => {
+      if (active) setRfp(data);
+    }).catch(err => {
+      if (active) setError(formatApiError(err, 'Failed to load RFP'));
+    }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [id, retry]);
 
   const handleDelete = async () => {
     if (!id || !window.confirm('Are you sure you want to delete this RFP?')) {
@@ -62,6 +58,7 @@ export function RFPView() {
     if (!dateString) return 'N/A';
     return new Date(dateString).toLocaleDateString('en-US', {
       year: 'numeric',
+      timeZone: 'UTC',
       month: 'long',
       day: 'numeric',
     });
@@ -78,7 +75,7 @@ export function RFPView() {
     });
   };
 
-  if (loading) {
+  if (loading || (!error && rfp && id !== rfp.id)) {
     return (
       <div className="rfp-view">
         <div className="loading-state">
@@ -95,7 +92,7 @@ export function RFPView() {
         <div className="error-message">
           {error}
           <div className="error-actions">
-            <button onClick={() => id && loadRFP(id)} className="btn btn-secondary">
+            <button onClick={() => setRetry(v => v + 1)} className="btn btn-secondary">
               Retry
             </button>
             <Link to="/rfps" className="btn btn-secondary">
@@ -139,16 +136,21 @@ export function RFPView() {
           <Link to={`/rfps/${rfp.id}/proposals`} className="btn btn-primary">
             View Proposals
           </Link>
-          <Link to={`/rfps/${rfp.id}/edit`} className="btn btn-secondary">
-            Edit
-          </Link>
-          <button
-            onClick={handleDelete}
-            className="btn btn-danger"
-            disabled={deleting}
-          >
-            {deleting ? 'Deleting...' : 'Delete'}
-          </button>
+          {canEdit && <>
+            {['draft', 'sent'].includes(rfp.status) && (
+              <Link className="btn btn-primary" to={`/rfps/send?rfp=${rfp.id}`}>Prepare invitations</Link>
+            )}
+            <Link to={`/rfps/${rfp.id}/edit`} className="btn btn-secondary">
+              Edit
+            </Link>
+            <button
+              onClick={handleDelete}
+              className="btn btn-danger"
+              disabled={deleting}
+            >
+              {deleting ? 'Deleting...' : 'Delete'}
+            </button>
+          </>}
         </div>
       </div>
 

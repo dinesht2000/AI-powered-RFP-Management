@@ -1,9 +1,9 @@
-import nodemailer, { Transporter, SendMailOptions } from "nodemailer";
+import { createHash } from "node:crypto";
+import nodemailer, { Transporter } from "nodemailer";
 import { RFP } from "../models/RFP";
 import { Vendor } from "../models/Vendor";
-import { EmailLogModel } from "../models/EmailLog";
+import { EmailLog, EmailLogModel } from "../models/EmailLog";
 import {
-  generateRFPEmailHTML,
   generateRFPEmailText,
 } from "../templates/rfpEmailTemplate";
 
@@ -25,7 +25,8 @@ export interface EmailConfig {
 }
 
 export interface SendRFPEmailOptions {
-  rfp: RFP;
+  rfp?: RFP;
+  actor: string;
   vendor: Vendor;
   senderName?: string;
   senderEmail?: string;
@@ -181,162 +182,60 @@ export class EmailService {
     }
   }
 
-  /**
-   * Send RFP invitation email to a vendor
-   */
-  async sendRFPEmail(
-    options: SendRFPEmailOptions
-  ): Promise<{ success: boolean; emailLogId?: string; error?: string }> {
-    const { rfp, vendor, senderName, senderEmail, companyName, customSubject, customBody } = options;
+  async sendRFPEmail(options: SendRFPEmailOptions): Promise<EmailLog> {
+    const { rfp, vendor, actor, senderEmail, senderName, companyName } = options;
+    const from = this.config.from?.email || process.env.EMAIL_FROM_ADDRESS;
+    if (!from || !this.transporter) throw new Error("Email service unavailable");
 
-    if (!this.isConfigured || !this.transporter) {
-      const error = "Email service is not configured";
-      console.error(error);
+    const subject = options.customSubject?.replace(/\{vendor_name\}/g, () => vendor.name)
+      ?? `RFP Invitation: ${rfp?.rfp_number} - ${rfp?.title}`;
+    const body = options.customBody?.replace(/\{vendor_name\}/g, () => vendor.name)
+      ?? (rfp && generateRFPEmailText({ rfp, vendor, senderName, senderEmail, companyName }));
+    if (!body || /[\r\n]/.test(subject)) throw new Error("Invalid email content");
 
-      // Log failed email attempt
-      try {
-        const emailLog = await EmailLogModel.create({
-          rfp_id: rfp.id,
-          vendor_id: vendor.id,
-          recipient_email: vendor.email,
-          recipient_name: vendor.name,
-          subject: `RFP Invitation: ${rfp.rfp_number} - ${rfp.title}`,
-          body: generateRFPEmailText({
-            rfp,
-            vendor,
-            senderName,
-            senderEmail,
-            companyName,
-          }),
-          email_type: "rfp_invitation",
-          status: "failed",
-          error_message: error,
-        });
-        return { success: false, emailLogId: emailLog.id, error };
-      } catch (logError) {
-        console.error("Failed to log email error:", logError);
-        return { success: false, error };
-      }
-    }
+    // Generated text includes mutable draft/sent status. Key it on the underlying content.
+    const identity = options.customBody ? body : [rfp?.description, rfp?.due_date, senderName, companyName];
+    const key = createHash("sha256").update(JSON.stringify([
+      rfp?.id, vendor.id, vendor.email, subject, identity, senderEmail,
+    ])).digest("hex");
 
-    // Validate vendor email
-    if (!vendor.email || !vendor.email.includes("@")) {
-      const error = `Invalid vendor email: ${vendor.email}`;
-      console.error(error);
-
-      try {
-        const emailLog = await EmailLogModel.create({
-          rfp_id: rfp.id,
-          vendor_id: vendor.id,
-          recipient_email: vendor.email || "unknown",
-          recipient_name: vendor.name,
-          subject: `RFP Invitation: ${rfp.rfp_number} - ${rfp.title}`,
-          body: generateRFPEmailText({
-            rfp,
-            vendor,
-            senderName,
-            senderEmail,
-            companyName,
-          }),
-          email_type: "rfp_invitation",
-          status: "failed",
-          error_message: error,
-        });
-        return { success: false, emailLogId: emailLog.id, error };
-      } catch (logError) {
-        console.error("Failed to log email error:", logError);
-        return { success: false, error };
-      }
-    }
-
-    // Use custom subject/body if provided, otherwise use template
-    const subject = customSubject || `RFP Invitation: ${rfp.rfp_number} - ${rfp.title}`;
-    let htmlBody: string;
-    let textBody: string;
-    
-    if (customBody) {
-      // Use custom body, convert newlines to HTML breaks for HTML version
-      textBody = customBody;
-      htmlBody = customBody.replace(/\n/g, "<br>");
-    } else {
-      // Use template-generated content
-      htmlBody = generateRFPEmailHTML({
-        rfp,
-        vendor,
-        senderName,
-        senderEmail,
-        companyName,
+    let log: EmailLog;
+    try {
+      log = await EmailLogModel.create({
+        dedupe_key: key, actor, rfp_id: rfp?.id, vendor_id: vendor.id,
+        recipient_email: vendor.email, recipient_name: vendor.name, subject, body,
+        email_type: rfp ? "rfp_invitation" : "other", status: "pending",
+        message_id: `<${key}@${from.split("@")[1]}>`,
       });
-      textBody = generateRFPEmailText({
-        rfp,
-        vendor,
-        senderName,
-        senderEmail,
-        companyName,
-      });
+    } catch (error) {
+      if ((error as { code?: number }).code !== 11000) throw error;
+      return EmailLogModel.findOne({ dedupe_key: key }).orFail();
     }
-
-    const fromAddress =
-      this.config.from?.email || process.env.EMAIL_FROM_ADDRESS;
-    const fromName = this.config.from?.name || process.env.EMAIL_FROM_NAME;
-
-    if (!fromAddress || !fromName) {
-      const error = "From address or name is not set";
-      console.error(error);
-      return { success: false, error };
-    }
-
-    const mailOptions: SendMailOptions = {
-      from: `${fromName} <${fromAddress}>`,
-      to: vendor.email,
-      subject,
-      text: textBody,
-      html: htmlBody,
-      replyTo: senderEmail || fromAddress,
-    };
 
     try {
-      // Send email
-      const info = await this.transporter.sendMail(mailOptions);
-      console.log("Email sent successfully:", info.messageId);
-
-      // Log successful email
-      const emailLog = await EmailLogModel.create({
-        rfp_id: rfp.id,
-        vendor_id: vendor.id,
-        recipient_email: vendor.email,
-        recipient_name: vendor.name,
-        subject,
-        body: textBody,
-        email_type: "rfp_invitation",
-        status: "sent",
+      const info = await this.transporter.sendMail({
+        from: { address: from, name: this.config.from?.name || "RFP Management" },
+        to: vendor.email, subject, text: body, replyTo: senderEmail || from,
+        messageId: log.message_id!,
       });
-
-      return { success: true, emailLogId: emailLog.id };
+      if (info.accepted?.length) {
+        log.status = "sent";
+        log.sent_at = new Date();
+        log.message_id = info.messageId || log.message_id;
+      } else if (info.rejected?.length) {
+        log.status = "failed";
+        log.error_message = "Recipient rejected by SMTP server.";
+      }
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : "Unknown error occurred";
-      console.error("Error sending email:", errorMessage);
-
-      // Log failed email
-      try {
-        const emailLog = await EmailLogModel.create({
-          rfp_id: rfp.id,
-          vendor_id: vendor.id,
-          recipient_email: vendor.email,
-          recipient_name: vendor.name,
-          subject,
-          body: textBody,
-          email_type: "rfp_invitation",
-          status: "failed",
-          error_message: errorMessage,
-        });
-        return { success: false, emailLogId: emailLog.id, error: errorMessage };
-      } catch (logError) {
-        console.error("Failed to log email error:", logError);
-        return { success: false, error: errorMessage };
+      // A lost SMTP acknowledgement can mean the message was already accepted.
+      const code = (error as { responseCode?: number }).responseCode;
+      if (code && code >= 400 && code < 600) {
+        log.status = "failed";
+        log.error_message = `SMTP rejected the message (${code}).`;
       }
     }
+    if (log.status === "pending") log.error_message = "Verify delivery with the mail provider before retrying.";
+    return log.save();
   }
 
   /**
@@ -350,6 +249,6 @@ export class EmailService {
    * Check if email service is configured
    */
   isEmailConfigured(): boolean {
-    return this.isConfigured;
+    return this.isConfigured && !!(this.config.from?.email || process.env.EMAIL_FROM_ADDRESS);
   }
 }

@@ -202,35 +202,13 @@ Please analyze this request and return a JSON object with all the relevant RFP d
       );
 
       // Parse and validate AI response
-      let parsedResponse: any;
+      let parsedResponse: unknown;
       try {
-        // Clean the response - remove markdown code blocks if present
-        let cleanedResponse = aiResponse.trim();
-
-        // Remove markdown code blocks (```json ... ``` or ``` ... ```)
-        cleanedResponse = cleanedResponse
-          .replace(/^```(?:json)?\s*/i, "")
-          .replace(/\s*```$/i, "");
-        cleanedResponse = cleanedResponse.trim();
-
-        // Try to extract JSON object if there's extra text
-        const jsonMatch = cleanedResponse.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          parsedResponse = JSON.parse(jsonMatch[0]);
-        } else {
-          parsedResponse = JSON.parse(cleanedResponse);
-        }
-      } catch (parseError) {
-        const errorMessage =
-          parseError instanceof Error
-            ? parseError.message
-            : "Unknown parse error";
-        throw new Error(
-          `Failed to parse AI response as JSON: ${errorMessage}. Response preview: ${aiResponse.substring(
-            0,
-            300
-          )}`
-        );
+        const json = aiResponse.match(/\{[\s\S]*\}/)?.[0] ?? aiResponse;
+        // Both extraction prompts allow null for omitted fields.
+        parsedResponse = JSON.parse(json, (_key, value) => value === null ? undefined : value);
+      } catch {
+        throw new Error("Invalid JSON returned by the generation service.");
       }
 
       // Validate extracted data
@@ -277,7 +255,7 @@ Please analyze this request and return a JSON object with all the relevant RFP d
       };
 
       return {
-        rfp: rfpData as any,
+        rfp: rfpData as GenerateRFPResponse["rfp"],
         extractedData: {
           budget: extractedData.budget,
           requirements: extractedData.requirements,

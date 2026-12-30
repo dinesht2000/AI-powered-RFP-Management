@@ -84,7 +84,6 @@ export class IMAPService {
         host: this.config.host,
         port: this.config.port,
         tls: this.config.secure,
-        tlsOptions: { rejectUnauthorized: false }, // Allow self-signed certificates
       });
 
       // Set connection timeout (30 seconds)
@@ -231,9 +230,11 @@ export class IMAPService {
             struct: true,
           });
 
-          let processedCount = 0;
+          let processing = 0;
+          let ended = false;
 
           fetch.on('message', (msg) => {
+            processing++;
             let uid: number | null = null;
             let bodyBuffer = Buffer.alloc(0);
 
@@ -252,18 +253,11 @@ export class IMAPService {
                 const parsed = await simpleParser(bodyBuffer);
                 const emailMessage = this.parseEmail(parsed, uid!, bodyBuffer.toString());
                 emails.push(emailMessage);
-                processedCount++;
-
-                if (processedCount === uids.length) {
-                  resolve(emails);
-                }
               } catch (parseErr) {
                 console.error(`Error parsing email UID ${uid}:`, parseErr);
-                processedCount++;
-
-                if (processedCount === uids.length) {
-                  resolve(emails);
-                }
+              } finally {
+                processing--;
+                if (ended && !processing) resolve(emails);
               }
             });
           });
@@ -273,8 +267,9 @@ export class IMAPService {
           });
 
           fetch.once('end', () => {
-            if (processedCount === 0) {
-              resolve([]);
+            ended = true;
+            if (processing === 0) {
+              resolve(emails);
             }
           });
         });

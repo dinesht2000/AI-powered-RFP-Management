@@ -8,7 +8,11 @@ import { ProposalExtractionResult } from "./proposalParsingService";
  */
 export interface ProposalComparisonData {
   proposalId: string;
+  sourceText: string;
   vendorId: string;
+  vendorAvailable: boolean;
+  verified: boolean;
+  updatedAt: Date;
   vendorName: string;
   vendorCompany: string;
   status: string;
@@ -59,7 +63,12 @@ export interface ProposalComparisonData {
 /**
  * Comparison result for all proposals in an RFP
  */
+const scoringWeights = { price: 0.4, term: 0.3, completeness: 0.3 };
+const currencies = new Set(Intl.supportedValuesOf("currency"));
+
 export interface ProposalComparisonResult {
+  scoringWeights: typeof scoringWeights;
+  rankingBlockedReason?: string;
   rfpId: string;
   rfpTitle: string;
   rfpNumber: string;
@@ -89,21 +98,6 @@ export interface ProposalComparisonResult {
  * Service for comparing proposals
  */
 export class ComparisonService {
-  /**
-   * Extract numeric price from price string
-   */
-  private extractNumericPrice(
-    priceString?: string | null
-  ): number | null {
-    if (!priceString) return null;
-
-    // Remove currency symbols and text, keep only numbers and decimal points
-    const cleaned = priceString.replace(/[^\d.,]/g, "").replace(/,/g, "");
-
-    const numeric = parseFloat(cleaned);
-    return isNaN(numeric) ? null : numeric;
-  }
-
   /**
    * Calculate completeness score for a proposal
    */
@@ -230,71 +224,28 @@ export class ComparisonService {
     return Math.min(score, maxScore);
   }
 
-  /**
-   * Parse proposal text to extract structured data
-   * This is a simplified parser - in production, you might want to store extracted data as JSON
-   */
-  private parseProposalText(
-    proposalText?: string | null
-  ): ProposalExtractionResult | null {
-    if (!proposalText) return null;
-
-    // This is a basic parser - in a real scenario, you'd want to store the extracted data
-    // as JSON when proposals are parsed, or re-parse using AI
-    // For now, we'll extract what we can from the formatted text
-
-    const result: Partial<ProposalExtractionResult> = {};
-
-    // Extract summary
-    const summaryMatch = proposalText.match(/Summary:\s*(.+?)(?:\n|$)/i);
-    if (summaryMatch) {
-      result.summary = summaryMatch[1].trim();
-    }
-
-    // Extract total price
-    const priceMatch = proposalText.match(/Total Price:\s*([^\n]+)/i);
-    if (priceMatch) {
-      const priceStr = priceMatch[1].trim();
-      result.totalPrice = priceStr;
-      // Try to extract currency
-      const currencyMatch = priceStr.match(/([A-Z]{3})\s/);
-      if (currencyMatch) {
-        result.currency = currencyMatch[1];
-      }
-    }
-
-    // Extract payment terms
-    const paymentMatch = proposalText.match(/Payment Terms:\s*([^\n]+)/i);
-    if (paymentMatch) {
-      result.paymentTerms = paymentMatch[1].trim();
-    }
-
-    // Extract delivery terms
-    const deliveryMatch = proposalText.match(/Delivery Terms:\s*([^\n]+)/i);
-    if (deliveryMatch) {
-      result.deliveryTerms = deliveryMatch[1].trim();
-    }
-
-    // Extract warranty
-    const warrantyMatch = proposalText.match(/Warranty:\s*([^\n]+)/i);
-    if (warrantyMatch) {
-      result.warranty = warrantyMatch[1].trim();
-    }
-
-    // Extract validity
-    const validityMatch = proposalText.match(/Proposal Validity:\s*([^\n]+)/i);
-    if (validityMatch) {
-      result.validity = validityMatch[1].trim();
-    }
-
-    // Check for line items
-    if (proposalText.includes("Line Items:")) {
-      result.lineItems = []; // Simplified - would need more parsing
-    }
-
-    return Object.keys(result).length > 0
-      ? (result as ProposalExtractionResult)
-      : null;
+  // Parse only explicitly labelled lines. An empty label must not consume the next field.
+  private parseProposalText(text?: string | null): ProposalExtractionResult | null {
+    if (!text) return null;
+    const field = (label: string) => {
+      const matches = [...text.matchAll(new RegExp("^[ \\t]*" + label + ":[ \\t]*([^\\r\\n]*)", "gim"))];
+      return matches.length === 1 ? matches[0][1].trim() || undefined : undefined;
+    };
+    const section = (name:string) => text.split(name + ":")[1]?.split(/\r?\n\s*\r?\n/)[0] ?? "";
+    const entries = (name:string) => [...section(name).matchAll(/^\d+\.\s+(.+)$/gm)].map(m => m[1]);
+    return {
+      summary: field("Summary"),
+      totalPrice: field("Total Price"),
+      paymentTerms: field("Payment Terms"),
+      deliveryTerms: field("Delivery Terms"),
+      warranty: field("Warranty"),
+      validity: field("Proposal Validity"),
+      lineItems: entries("Line Items").map(item => ({item})),
+      conditions: entries("Terms and Conditions"),
+      contactInfo: section("Contact Information") ? {
+        name: field("Name"), email: field("Email"), phone: field("Phone"),
+      } : undefined,
+    };
   }
 
   /**
@@ -316,6 +267,7 @@ export class ComparisonService {
         rfpTitle: rfp.title,
         rfpNumber: rfp.rfp_number,
         totalProposals: 0,
+        scoringWeights,
         proposals: [],
         summary: {
           averageCompleteness: 0,
@@ -334,9 +286,13 @@ export class ComparisonService {
     const comparisonData: ProposalComparisonData[] = [];
     const prices: number[] = [];
 
+    const vendors = await VendorModel.find({
+      _id: { $in: proposals.map((proposal) => proposal.vendor_id) },
+    }).select("name company_name");
+    const byId = new Map(vendors.map((vendor) => [vendor.id, vendor]));
+
     for (const proposal of proposals) {
-      const vendor = await VendorModel.findById(proposal.vendor_id);
-      if (!vendor) continue;
+      const vendor = byId.get(proposal.vendor_id.toString());
 
       // Parse proposal text to extract structured data
       const extractedData = this.parseProposalText(proposal.proposal_text);
@@ -345,11 +301,17 @@ export class ComparisonService {
       const completeness = this.calculateCompletenessScore(extractedData);
 
       // Extract pricing
-      const numericPrice = this.extractNumericPrice(
-        extractedData?.totalPrice
-      );
-      if (numericPrice !== null) {
-        prices.push(numericPrice);
+      // Only rank an unambiguous amount with an explicit ISO currency.
+      const amount = extractedData?.totalPrice?.replace(/^(USD)\s+\$\s*|^(EUR)\s+€\s*|^(GBP)\s+£\s*|^(INR)\s+₹\s*/i, "$1$2$3$4 ");
+      const match = amount?.match(/^([A-Z]{3})\s+(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/i);
+      let numericPrice: number | null = null;
+      if (match && extractedData && currencies.has(match[1].toUpperCase())) {
+        extractedData.currency = match[1].toUpperCase();
+        const cents = Number(match[2].replace(/,/g, "") + (match[3] ?? "").padEnd(2, "0"));
+        if (Number.isSafeInteger(cents) && cents > 0 && cents < 1e15) {
+          numericPrice = cents / 100;
+          if (proposal.status !== "rejected") prices.push(numericPrice);
+        }
       }
 
       // Calculate term score
@@ -358,9 +320,13 @@ export class ComparisonService {
       // Build comparison data
       const data: ProposalComparisonData = {
         proposalId: proposal.id,
+        sourceText: proposal.proposal_text ?? "",
         vendorId: proposal.vendor_id.toString(),
-        vendorName: vendor.name,
-        vendorCompany: vendor.company_name,
+        vendorAvailable: !!vendor,
+        verified: !!(proposal.reviewed_at && proposal.reviewed_by),
+        updatedAt: proposal.updated_at,
+        vendorName: vendor?.name ?? "Unavailable vendor",
+        vendorCompany: vendor?.company_name ?? "",
         status: proposal.status,
         submittedAt: proposal.submitted_at,
         pricing: {
@@ -392,65 +358,40 @@ export class ComparisonService {
       comparisonData.push(data);
     }
 
-    // Calculate price scores (normalized, lower price = higher score)
-    if (prices.length > 0) {
-      const minPrice = Math.min(...prices);
-      const maxPrice = Math.max(...prices);
-      const priceRange = maxPrice - minPrice;
+    const eligible = comparisonData.filter(p => p.status !== "rejected");
+    const incomplete = !eligible.length || eligible.some(p => !p.verified || !p.vendorAvailable ||
+      !["submitted", "under_review", "accepted"].includes(p.status));
+    const rankingBlockedReason = incomplete
+      ? "Every bid needs a verified vendor and eligible status. Confirm pending or legacy bids. Rejected bids are excluded."
+      : prices.length !== eligible.length || new Set(eligible.map(d => d.pricing.currency)).size !== 1
+        ? "All bids need one positive total in the same currency, for example Total Price: USD 1250.00."
+        : undefined;
 
-      comparisonData.forEach((data) => {
-        if (data.pricing.numericPrice !== null && priceRange > 0) {
-          // Normalize: lower price gets higher score
-          const numericPrice = data.pricing.numericPrice;
-          if (numericPrice !== null && numericPrice !== undefined) {
-            data.scores.priceScore =
-              100 - ((numericPrice - minPrice) / priceRange) * 100;
-          }
-        } else if (data.pricing.numericPrice !== null && data.pricing.numericPrice !== undefined) {
-          // All prices are the same
-          data.scores.priceScore = 50;
-        }
+    if (rankingBlockedReason) {
+      prices.length = 0;
+    } else {
+      const min = Math.min(...prices);
+      const range = Math.max(...prices) - min;
+      eligible.forEach(({ scores }, index) => {
+        scores.priceScore = range ? 100 - ((prices[index] - min) / range) * 100 : 50;
+        scores.overallScore = scores.priceScore * scoringWeights.price +
+          scores.termScore * scoringWeights.term +
+          scores.completenessScore * scoringWeights.completeness;
       });
     }
 
-    // Calculate overall scores (weighted average)
-    comparisonData.forEach((data) => {
-      const weights = {
-        price: 0.4,
-        term: 0.3,
-        completeness: 0.3,
-      };
-
-      let totalWeight = 0;
-      let weightedSum = 0;
-
-      if (data.scores.priceScore !== undefined) {
-        weightedSum += data.scores.priceScore * weights.price;
-        totalWeight += weights.price;
-      }
-
-      weightedSum += data.scores.termScore * weights.term;
-      totalWeight += weights.term;
-
-      weightedSum += data.scores.completenessScore * weights.completeness;
-      totalWeight += weights.completeness;
-
-      data.scores.overallScore =
-        totalWeight > 0 ? weightedSum / totalWeight : 0;
-    });
-
     // Calculate summary statistics
-    const proposalsWithPricing = comparisonData.filter(
+    const proposalsWithPricing = eligible.filter(
       (d) => d.pricing.numericPrice !== null
     ).length;
-    const proposalsWithTerms = comparisonData.filter(
+    const proposalsWithTerms = eligible.filter(
       (d) => d.terms.hasTerms
     ).length;
     const averageCompleteness =
-      comparisonData.reduce(
+      eligible.reduce(
         (sum, d) => sum + d.completeness.completenessScore,
         0
-      ) / comparisonData.length;
+      ) / Math.max(eligible.length, 1);
 
     const summary = {
       averagePrice:
@@ -468,20 +409,20 @@ export class ComparisonService {
 
     // Generate rankings
     const rankings = {
-      byPrice: [...comparisonData]
+      byPrice: rankingBlockedReason ? [] : [...eligible]
         .filter((d) => d.pricing.numericPrice !== null)
         .sort(
           (a, b) =>
             (a.pricing.numericPrice || 0) - (b.pricing.numericPrice || 0)
         )
         .map((d) => d.proposalId),
-      byCompleteness: [...comparisonData]
+      byCompleteness: [...eligible]
         .sort(
           (a, b) =>
             b.completeness.completenessScore - a.completeness.completenessScore
         )
         .map((d) => d.proposalId),
-      byOverallScore: [...comparisonData]
+      byOverallScore: rankingBlockedReason ? [] : [...eligible]
         .sort(
           (a, b) => (b.scores.overallScore || 0) - (a.scores.overallScore || 0)
         )
@@ -493,6 +434,8 @@ export class ComparisonService {
       rfpTitle: rfp.title,
       rfpNumber: rfp.rfp_number,
       totalProposals: comparisonData.length,
+      scoringWeights,
+      rankingBlockedReason,
       proposals: comparisonData,
       summary,
       rankings,

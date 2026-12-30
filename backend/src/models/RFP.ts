@@ -16,19 +16,19 @@ export interface RFP extends Document {
 
 export interface CreateRFPInput {
   title: string;
-  description?: string;
+  description?: string | null;
   rfp_number: string;
   status?: RFPStatus;
-  due_date?: Date;
+  due_date?: Date | null;
   created_by?: string;
 }
 
 export interface UpdateRFPInput {
   title?: string;
-  description?: string;
+  description?: string | null;
   rfp_number?: string;
   status?: RFPStatus;
-  due_date?: Date;
+  due_date?: Date | null;
   created_by?: string;
 }
 
@@ -87,12 +87,9 @@ const rfpSchema = new Schema<RFP>(
   {
     timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },
     toJSON: {
-      transform: function (doc, ret) {
-        ret.id = ret._id.toString();
-        delete ret._id;
-        delete ret.__v;
-        return ret;
-      },
+      versionKey: false,
+      flattenObjectIds: true,
+      transform: (_doc, { _id, ...fields }) => ({ ...fields, id: _id.toString() }),
     },
   }
 );
@@ -109,7 +106,6 @@ interface RFPModelInterface extends Model<RFP> {
   getVendors(rfpId: string): Promise<Vendor[]>;
   removeVendor(rfpId: string, vendorId: string): Promise<boolean>;
   removeAllVendors(rfpId: string): Promise<boolean>;
-  update(id: string, input: UpdateRFPInput): Promise<RFP | null>;
   delete(id: string): Promise<boolean>;
 }
 
@@ -129,35 +125,16 @@ rfpSchema.statics.associateVendors = async function (
   vendorIds: string[],
   invitedBy?: string
 ): Promise<{ associated: number; skipped: number }> {
-  let associated = 0;
-  let skipped = 0;
-
-  for (const vendorId of vendorIds) {
-    try {
-      // Check if association already exists
-      const existing = await RFPVendorModel.findOne({
-        rfp_id: rfpId,
-        vendor_id: vendorId,
-      });
-
-      if (existing) {
-        skipped++;
-        continue;
-      }
-
-      // Create association
-      await RFPVendorModel.create({
-        rfp_id: rfpId,
-        vendor_id: vendorId,
-        invited_by: invitedBy || null,
-      });
-      associated++;
-    } catch (error) {
-      console.error(`Error associating vendor ${vendorId} with RFP ${rfpId}:`, error);
-      skipped++;
-    }
-  }
-
+  if (!vendorIds.length) return {associated:0, skipped:0};
+  const result = await RFPVendorModel.bulkWrite(vendorIds.map(vendor_id => ({
+    updateOne: {
+      filter: {rfp_id:rfpId, vendor_id},
+      update: {$setOnInsert: {invited_by:invitedBy || null, status:"invited", invited_at:new Date()}},
+      upsert: true,
+    },
+  })));
+  const associated = result.upsertedCount;
+  const skipped = vendorIds.length - associated;
   return { associated, skipped };
 };
 
@@ -167,7 +144,7 @@ rfpSchema.statics.getVendors = async function (rfpId: string): Promise<Vendor[]>
     .sort({ invited_at: -1 })
     .exec();
 
-  return associations.map((assoc) => assoc.vendor_id as unknown as Vendor);
+  return associations.map((assoc) => assoc.vendor_id as unknown as Vendor).filter(Boolean);
 };
 
 rfpSchema.statics.removeVendor = async function (rfpId: string, vendorId: string): Promise<boolean> {
@@ -181,25 +158,6 @@ rfpSchema.statics.removeVendor = async function (rfpId: string, vendorId: string
 rfpSchema.statics.removeAllVendors = async function (rfpId: string): Promise<boolean> {
   const result = await RFPVendorModel.deleteMany({ rfp_id: rfpId });
   return result.deletedCount > 0;
-};
-
-rfpSchema.statics.update = async function (id: string, input: UpdateRFPInput): Promise<RFP | null> {
-  const Model = this as Model<RFP>;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const updateData: any = {};
-  Object.entries(input).forEach(([key, value]) => {
-    if (value !== undefined) {
-      // Convert camelCase to snake_case for database columns
-      const dbKey = key.replace(/([A-Z])/g, '_$1').toLowerCase();
-      updateData[dbKey] = value;
-    }
-  });
-
-  if (Object.keys(updateData).length === 0) {
-    return Model.findById(id).exec();
-  }
-
-  return Model.findByIdAndUpdate(id, updateData, { new: true, runValidators: true }).exec();
 };
 
 rfpSchema.statics.delete = async function (id: string): Promise<boolean> {

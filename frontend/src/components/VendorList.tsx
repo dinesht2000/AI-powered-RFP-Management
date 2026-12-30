@@ -1,3 +1,4 @@
+import { useCanEdit } from '../session';
 import { Link } from 'react-router-dom';
 import type { Vendor } from '../types/vendor';
 
@@ -24,6 +25,7 @@ export function VendorList({
   onEdit,
   onDelete,
 }: VendorListProps) {
+  const canEdit = useCanEdit();
   const handleSearchChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     onSearchChange(event.target.value);
   };
@@ -55,7 +57,7 @@ export function VendorList({
       ) : vendors.length === 0 ? (
         <div className="empty-state">
           <p>No vendors found.</p>
-          <p className="text-muted">Use the form on the right to add your first vendor.</p>
+          {canEdit && <p className="text-muted">Use the form to add your first vendor.</p>}
         </div>
       ) : (
         <div className="vendor-table-wrapper">
@@ -101,20 +103,20 @@ export function VendorList({
                       <Link className="btn btn-secondary" to={`/vendors/${vendor.id}`}>
                         View
                       </Link>
-                      <button
+                      {canEdit && <button
                         type="button"
                         className="btn btn-primary"
                         onClick={() => onEdit(vendor)}
                       >
                         Edit
-                      </button>
-                      <button
+                      </button>}
+                      {canEdit && <button
                         type="button"
                         className="btn btn-danger"
                         onClick={() => onDelete(vendor)}
                       >
                         Delete
-                      </button>
+                      </button>}
                     </div>
                   </td>
                 </tr>

@@ -81,9 +81,10 @@ export interface GetVendorEmailLogsResponse {
 
 export interface SendRFPInput {
   vendorIds: string[];
+  preview: Pick<Vendor, "id" | "name" | "email">[];
   subject: string;
   body: string;
-  rfpId?: string;
+  rfpId: string;
   attachments?: string[];
 }
 

@@ -23,7 +23,7 @@ export function RecommendationCard({
   }
 
   const bestProposal = proposals.find(
-    (proposal) => proposal.id === recommendation.bestProposalId
+    (proposal) => proposal.proposalId === recommendation.bestProposalId
   );
 
   return (
@@ -44,12 +44,12 @@ export function RecommendationCard({
         <div className="best-proposal-callout">
           <div>
             <strong>Best Match</strong>
-            <p>{bestProposal.vendor_name}</p>
+            <p>{bestProposal.vendorName}</p>
           </div>
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => onHighlightProposal?.(bestProposal.id)}
+            onClick={() => onHighlightProposal?.(bestProposal.proposalId)}
           >
             Highlight in table
           </button>

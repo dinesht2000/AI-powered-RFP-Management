@@ -169,7 +169,7 @@ async function seedDatabase(): Promise<void> {
               status: i === 0 ? 'submitted' : 'pending',
               proposal_text: `Proposal from ${createdVendors[i].company_name} for ${firstRFP.title}`,
             };
-            const proposal = await ProposalModel.create(proposalData);
+            await ProposalModel.create(proposalData);
             console.log(`  ✅ Created proposal for ${createdVendors[i].company_name}`);
           }
         } catch (error: any) {

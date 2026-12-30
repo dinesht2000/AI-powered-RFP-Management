@@ -74,7 +74,6 @@ export class AIService {
           response_format: { type: "json_object" }, // Force JSON response
         });
 
-        console.log("OpenAI response:", response.choices[0]?.message);
 
         const content = response.choices[0]?.message?.content;
         if (!content) {
